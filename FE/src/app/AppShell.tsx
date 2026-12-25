@@ -216,7 +216,7 @@ export function AppShell({ role }: AppShellProps) {
                 aria-hidden="true"
               />
               <span className="font-display truncate text-base font-medium text-[var(--color-ink)]">
-                TDA-SegUNet
+                Phân đoạn ảnh não
               </span>
             </div>
           )}
@@ -288,7 +288,7 @@ export function AppShell({ role }: AppShellProps) {
                   aria-hidden="true"
                 />
                 <span className="text-base font-semibold text-[var(--text-primary)]">
-                  TDA-SegUNet
+                  Phân đoạn ảnh não
                 </span>
               </div>
               <IconButton

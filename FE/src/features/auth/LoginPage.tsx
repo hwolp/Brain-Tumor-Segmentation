@@ -165,14 +165,14 @@ export function LoginPage() {
               aria-hidden="true"
             />
             <span className="text-xs font-medium text-[var(--color-ink-2)]">
-              TDA-SegUNet
+              Phân đoạn ảnh não
             </span>
           </div>
           <h1 className="font-display mt-3 text-[1.75rem] leading-[1.08] font-normal text-[var(--color-ink)]">
             Đăng nhập hệ thống
           </h1>
           <p className="mt-1.5 text-sm text-[var(--color-muted)]">
-            Trạm làm việc phân đoạn u não MRI đa xung
+            Trạm làm việc phân đoạn ảnh não MRI đa xung
           </p>
         </div>
 
