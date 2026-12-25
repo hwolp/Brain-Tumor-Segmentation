@@ -30,7 +30,10 @@ from app.schemas.case import CaseCreateRequest, CaseOut, CaseUpdateRequest
 from app.schemas.common import PaginatedResponse
 from app.schemas.patient import DeletionStatusOut
 from app.services.stored_file_service import StoredFileService
-from app.validators.nifti_validator import check_model_profile
+from app.validators.nifti_validator import (
+    check_model_profile,
+    resolve_manifest_required_modalities,
+)
 
 
 def compute_case_request_digest(payload: CaseCreateRequest) -> str:
@@ -53,16 +56,17 @@ def compute_case_inference_status(
     manifest_path: Path | None = None,
 ) -> tuple[str, bool, list[str]]:
     """Compute case readiness, can_run_inference, and blocking_reasons from active volumes."""
+    required_modalities = resolve_manifest_required_modalities(manifest_path)
     valid_by_modality = {
         vol.modality: vol for vol in active_volumes if vol.validation_status == "valid"
     }
-    missing = [mod for mod in ("flair", "t1ce") if mod not in valid_by_modality]
+    missing = [mod for mod in required_modalities if mod not in valid_by_modality]
     if missing:
         reasons = [f"Thiếu xung MRI {mod.upper()} hợp lệ." for mod in missing]
         return "missing_inputs", False, reasons
 
     warnings: list[str] = []
-    for mod in ("flair", "t1ce"):
+    for mod in required_modalities:
         vol = valid_by_modality[mod]
         compatible, mod_warnings = check_model_profile(
             shape=[int(v) for v in vol.shape],

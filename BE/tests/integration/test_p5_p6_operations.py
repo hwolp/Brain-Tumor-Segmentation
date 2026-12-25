@@ -38,7 +38,7 @@ from app.services.inference_job_service import reap_expired_attempts
 _HASHER = PasswordHasher()
 _PASSWORD = "P5P6Integration123!"
 _WORKER_TOKEN = "p5-p6-test-worker-token"
-_MODEL_VERSION = "tda-seg-unet:cce-dice-ep136"
+_MODEL_VERSION = "tda-resnet34-4mri-film:v2-ep12"
 _CASE_SHAPE = (240, 240, 155)
 _CASE_AFFINE: list[list[float]] = [
     [1.0, 0.0, 0.0, -120.0],
@@ -139,7 +139,7 @@ def _seed_ready_case(
     doctor: User,
     *,
     storage_root: Path | None = None,
-    modalities: tuple[str, ...] = ("flair", "t1ce"),
+    modalities: tuple[str, ...] = ("flair", "t1ce", "t1", "t2"),
 ) -> tuple[uuid.UUID, str]:
     patient = Patient(
         owner_id=doctor.id,
@@ -155,7 +155,7 @@ def _seed_ready_case(
         owner_id=doctor.id,
         study_date=date.today(),
         notes="Private clinical note must not reach admin APIs.",
-        readiness="ready" if set(modalities) == {"flair", "t1ce"} else "missing_inputs",
+        readiness="ready" if {"flair", "t1ce", "t1", "t2"} <= set(modalities) else "missing_inputs",
         input_revision=len(modalities),
     )
     db.add(case)
@@ -182,7 +182,7 @@ def _seed_ready_case(
         else:
             s_key = uuid.uuid4()
             size_bytes = 1024
-            sha256 = ("a" if modality == "flair" else "b") * 64
+            sha256 = ("abcd"[idx % 4]) * 64
 
         stored_file = StoredFile(
             storage_key=s_key,
@@ -360,7 +360,8 @@ def test_doctor_job_idempotency_active_conflict_and_worker_claim(
     assert claim.status_code == 200, claim.text
     claim_data = claim.json()
     assert claim_data["job_id"] == job_id
-    assert len(claim_data["files"]) == 2
+    assert len(claim_data["files"]) == 4
+    assert [f["modality"] for f in claim_data["files"]] == ["flair", "t1ce", "t1", "t2"]
     assert {file["extension"] for file in claim_data["files"]} == {"nii.gz"}
 
     bad_hb = p5_p6_client.post(

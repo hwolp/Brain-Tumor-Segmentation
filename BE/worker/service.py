@@ -264,15 +264,37 @@ class InferenceWorker:
                                 "total_slices": safe_total,
                             }
 
+                required_modalities = self.manifest.get(
+                    "required_modalities", ["flair", "t1ce", "t1", "t2"]
+                )
+                missing_mods = [
+                    mod for mod in required_modalities if mod not in input_paths
+                ]
+                if missing_mods:
+                    raise InputGeometryError(
+                        f"Missing required modality inputs from claim: {missing_mods}"
+                    )
+
+                extra_paths = {
+                    mod: path
+                    for mod, path in input_paths.items()
+                    if mod not in {"flair", "t1ce"}
+                }
+                run_kwargs: dict[str, Any] = {
+                    "progress_callback": progress,
+                    "device": self.device,
+                    "checkpoint_path": self.checkpoint_path,
+                    "preloaded_model": self.model,
+                }
+                if extra_paths:
+                    run_kwargs["extra_modality_paths"] = extra_paths
+
                 result = run_case(
                     input_paths["flair"],
                     input_paths["t1ce"],
                     self.manifest_path,
                     tmp_path / "outputs",
-                    progress_callback=progress,
-                    device=self.device,
-                    checkpoint_path=self.checkpoint_path,
-                    preloaded_model=self.model,
+                    **run_kwargs,
                 )
                 self.api.complete(
                     job_id=job_id,

@@ -10,7 +10,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO
 
 from fastapi import UploadFile
 from sqlalchemy import or_, select
@@ -30,6 +30,7 @@ from app.repositories.system_setting_repo import SystemSettingRepository
 from app.schemas.admin_benchmark import (
     AdminBenchmarkDetailOut,
     AdminBenchmarkSummaryOut,
+    BenchmarkArtifactKind,
     BenchmarkDeletionOut,
     BenchmarkMetricsOut,
 )
@@ -47,6 +48,8 @@ from app.validators.nifti_validator import (
     _stream_upload_to_staging,
     check_geometry_compatibility,
     check_model_profile,
+    extract_required_modalities,
+    resolve_manifest_required_modalities,
     validate_and_stage_nifti_upload,
 )
 
@@ -156,6 +159,8 @@ def _to_detail(run: AdminBenchmarkRun, created_by_username: str) -> AdminBenchma
         metrics=metrics_out,
         coverage=run.coverage_json if isinstance(run.coverage_json, dict) else None,
         has_pred_mask=run.pred_mask_file_id is not None,
+        has_t1=run.t1_file_id is not None,
+        has_t2=run.t2_file_id is not None,
         created_by_username=created_by_username,
     )
 
@@ -242,6 +247,8 @@ class AdminBenchmarkService:
         notes: str | None,
         flair_upload: UploadFile,
         t1ce_upload: UploadFile,
+        t1_upload: UploadFile | None = None,
+        t2_upload: UploadFile | None = None,
         gt_mask_upload: UploadFile,
         request_id: str,
         ip_address: str,
@@ -262,6 +269,23 @@ class AdminBenchmarkService:
             )
         clean_notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
 
+        manifest_path = _manifest_path(self.settings)
+        required_modalities = resolve_manifest_required_modalities(manifest_path)
+        if "t1" in required_modalities and t1_upload is None:
+            raise AppError(
+                status_code=422,
+                code="validation_error",
+                message="Mô hình AI hiện tại yêu cầu đủ xung T1.",
+                details=[{"field": "t1", "reason": "missing_required_modality", "type": "missing"}],
+            )
+        if "t2" in required_modalities and t2_upload is None:
+            raise AppError(
+                status_code=422,
+                code="validation_error",
+                message="Mô hình AI hiện tại yêu cầu đủ xung T2.",
+                details=[{"field": "t2", "reason": "missing_required_modality", "type": "missing"}],
+            )
+
         worker = self.db.get(WorkerInstance, clean_worker_id)
         if worker is None:
             raise AppError(
@@ -275,6 +299,8 @@ class AdminBenchmarkService:
 
         flair_staged: StagedFile | None = None
         t1ce_staged: StagedFile | None = None
+        t1_staged: StagedFile | None = None
+        t2_staged: StagedFile | None = None
         gt_raw_staged: StagedFile | None = None
         gt_canon_staged: StagedFile | None = None
         canonical_temp: Path | None = None
@@ -289,6 +315,11 @@ class AdminBenchmarkService:
                 max_decompressed_bytes=max_decompressed_bytes,
             )
             flair_staged = flair_val.staged_file
+            flair_geom = VolumeGeometry(
+                shape=flair_val.shape,
+                spacing_mm=flair_val.spacing_mm,
+                affine=flair_val.affine,
+            )
 
             t1ce_val = await validate_and_stage_nifti_upload(
                 upload=t1ce_upload,
@@ -299,11 +330,7 @@ class AdminBenchmarkService:
             t1ce_staged = t1ce_val.staged_file
 
             check_geometry_compatibility(
-                VolumeGeometry(
-                    shape=flair_val.shape,
-                    spacing_mm=flair_val.spacing_mm,
-                    affine=flair_val.affine,
-                ),
+                flair_geom,
                 VolumeGeometry(
                     shape=t1ce_val.shape,
                     spacing_mm=t1ce_val.spacing_mm,
@@ -311,12 +338,48 @@ class AdminBenchmarkService:
                 ),
             )
 
+            t1_val = None
+            if t1_upload is not None:
+                t1_val = await validate_and_stage_nifti_upload(
+                    upload=t1_upload,
+                    storage=self.storage,
+                    max_upload_bytes=max_upload_bytes,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                )
+                t1_staged = t1_val.staged_file
+                check_geometry_compatibility(
+                    flair_geom,
+                    VolumeGeometry(
+                        shape=t1_val.shape,
+                        spacing_mm=t1_val.spacing_mm,
+                        affine=t1_val.affine,
+                    ),
+                )
+
+            t2_val = None
+            if t2_upload is not None:
+                t2_val = await validate_and_stage_nifti_upload(
+                    upload=t2_upload,
+                    storage=self.storage,
+                    max_upload_bytes=max_upload_bytes,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                )
+                t2_staged = t2_val.staged_file
+                check_geometry_compatibility(
+                    flair_geom,
+                    VolumeGeometry(
+                        shape=t2_val.shape,
+                        spacing_mm=t2_val.spacing_mm,
+                        affine=t2_val.affine,
+                    ),
+                )
+
             compatible, warnings = check_model_profile(
                 shape=flair_val.shape,
                 spacing_mm=flair_val.spacing_mm,
                 affine=flair_val.affine,
                 orientation=flair_val.orientation,
-                manifest_path=_manifest_path(self.settings),
+                manifest_path=manifest_path,
             )
             if not compatible:
                 raise AppError(
@@ -360,7 +423,11 @@ class AdminBenchmarkService:
             _, system_quota = resolve_effective_quotas(self.system_settings, self.settings)
             _, system_used = self.files.get_committed_usage_bytes(admin.id)
             total_bytes = (
-                flair_val.size_bytes + t1ce_val.size_bytes + gt_canon_staged.size_bytes
+                flair_val.size_bytes
+                + t1ce_val.size_bytes
+                + (t1_val.size_bytes if t1_val is not None else 0)
+                + (t2_val.size_bytes if t2_val is not None else 0)
+                + gt_canon_staged.size_bytes
             )
             if system_used + total_bytes > system_quota:
                 raise AppError(
@@ -376,6 +443,18 @@ class AdminBenchmarkService:
             t1ce_obj = self.storage.commit(t1ce_staged.staging_key)
             t1ce_staged = None
             committed_keys.append(t1ce_obj.storage_key)
+
+            t1_obj = None
+            if t1_staged is not None:
+                t1_obj = self.storage.commit(t1_staged.staging_key)
+                t1_staged = None
+                committed_keys.append(t1_obj.storage_key)
+
+            t2_obj = None
+            if t2_staged is not None:
+                t2_obj = self.storage.commit(t2_staged.staging_key)
+                t2_staged = None
+                committed_keys.append(t2_obj.storage_key)
 
             gt_obj = self.storage.commit(gt_canon_staged.staging_key)
             gt_canon_staged = None
@@ -403,6 +482,35 @@ class AdminBenchmarkService:
                 state="committed",
                 owner_id=admin.id,
             )
+            files_to_persist: list[StoredFile] = [flair_file, t1ce_file]
+            t1_file: StoredFile | None = None
+            if t1_obj is not None and t1_val is not None:
+                t1_file = StoredFile(
+                    storage_key=uuid.UUID(t1_obj.storage_key),
+                    original_name="benchmark-t1.nii.gz"
+                    if t1_val.media_type == "application/gzip"
+                    else "benchmark-t1.nii",
+                    size_bytes=t1_obj.size_bytes,
+                    sha256=t1_obj.sha256,
+                    media_type=t1_val.media_type,
+                    state="committed",
+                    owner_id=admin.id,
+                )
+                files_to_persist.append(t1_file)
+            t2_file: StoredFile | None = None
+            if t2_obj is not None and t2_val is not None:
+                t2_file = StoredFile(
+                    storage_key=uuid.UUID(t2_obj.storage_key),
+                    original_name="benchmark-t2.nii.gz"
+                    if t2_val.media_type == "application/gzip"
+                    else "benchmark-t2.nii",
+                    size_bytes=t2_obj.size_bytes,
+                    sha256=t2_obj.sha256,
+                    media_type=t2_val.media_type,
+                    state="committed",
+                    owner_id=admin.id,
+                )
+                files_to_persist.append(t2_file)
             gt_file = StoredFile(
                 storage_key=uuid.UUID(gt_obj.storage_key),
                 original_name="benchmark-gt-seg.nii.gz",
@@ -412,7 +520,8 @@ class AdminBenchmarkService:
                 state="committed",
                 owner_id=admin.id,
             )
-            self.db.add_all([flair_file, t1ce_file, gt_file])
+            files_to_persist.append(gt_file)
+            self.db.add_all(files_to_persist)
             self.db.flush()
 
             run = AdminBenchmarkRun(
@@ -424,6 +533,8 @@ class AdminBenchmarkService:
                 stage="queued",
                 flair_file_id=flair_file.id,
                 t1ce_file_id=t1ce_file.id,
+                t1_file_id=t1_file.id if t1_file is not None else None,
+                t2_file_id=t2_file.id if t2_file is not None else None,
                 gt_mask_file_id=gt_file.id,
                 shape_json=flair_val.shape,
                 spacing_mm_json=flair_val.spacing_mm,
@@ -457,7 +568,14 @@ class AdminBenchmarkService:
                     self._rollback_cleanup_committed(committed_keys)
             raise
         finally:
-            for staged in (flair_staged, t1ce_staged, gt_raw_staged, gt_canon_staged):
+            for staged in (
+                flair_staged,
+                t1ce_staged,
+                t1_staged,
+                t2_staged,
+                gt_raw_staged,
+                gt_canon_staged,
+            ):
                 if staged is not None:
                     self.storage.staging_root.joinpath(staged.staging_key).unlink(missing_ok=True)
             if canonical_temp is not None:
@@ -497,7 +615,7 @@ class AdminBenchmarkService:
         self,
         *,
         benchmark_id: uuid.UUID,
-        artifact: Literal["flair", "t1ce", "gt_mask", "pred_mask"],
+        artifact: BenchmarkArtifactKind,
     ) -> StoredFile:
         run = self.benchmarks.get_by_id(benchmark_id)
         if run is None:
@@ -509,6 +627,8 @@ class AdminBenchmarkService:
         file_map: dict[str, uuid.UUID | None] = {
             "flair": run.flair_file_id,
             "t1ce": run.t1ce_file_id,
+            "t1": run.t1_file_id,
+            "t2": run.t2_file_id,
             "gt_mask": run.gt_mask_file_id,
             "pred_mask": run.pred_mask_file_id,
         }
@@ -561,6 +681,8 @@ class AdminBenchmarkService:
             for fid in (
                 run.flair_file_id,
                 run.t1ce_file_id,
+                run.t1_file_id,
+                run.t2_file_id,
                 run.gt_mask_file_id,
                 run.pred_mask_file_id,
                 run.coverage_file_id,
@@ -614,13 +736,37 @@ class AdminBenchmarkService:
             if run is None:
                 return None
 
+            manifest = _load_manifest_for_claim(self.settings, run)
+            required_modalities = extract_required_modalities(manifest)
+            available_ids: dict[str, uuid.UUID | None] = {
+                "flair": run.flair_file_id,
+                "t1ce": run.t1ce_file_id,
+                "t1": run.t1_file_id,
+                "t2": run.t2_file_id,
+            }
+            if any(available_ids.get(m) is None for m in required_modalities):
+                run.state = "failed"
+                run.error_code = "input_changed"
+                run.finished_at = now
+                self.db.flush()
+                continue
+
+            selected_modalities = list(required_modalities)
+            for mod in ("flair", "t1ce", "t1", "t2"):
+                if available_ids.get(mod) is not None and mod not in selected_modalities:
+                    selected_modalities.append(mod)
+            selected_file_ids = [
+                available_ids[mod]
+                for mod in selected_modalities
+                if available_ids[mod] is not None
+            ]
             file_rows = {
                 row.id: row
-                for row in self.files.list_by_ids([run.flair_file_id, run.t1ce_file_id])
+                for row in self.files.list_by_ids(selected_file_ids)
             }
             if any(
                 fid not in file_rows or file_rows[fid].state != "committed"
-                for fid in (run.flair_file_id, run.t1ce_file_id)
+                for fid in selected_file_ids
             ):
                 run.state = "failed"
                 run.error_code = "input_changed"
@@ -645,8 +791,6 @@ class AdminBenchmarkService:
             worker.current_job_id = run.id
             self.db.flush()
 
-            flair_row = file_rows[run.flair_file_id]
-            t1ce_row = file_rows[run.t1ce_file_id]
             claim_out = WorkerClaimOut(
                 job_id=run.id,
                 attempt_id=attempt_id,
@@ -654,27 +798,19 @@ class AdminBenchmarkService:
                 lease_token=lease_token,
                 lease_expires_at=run.lease_expires_at,
                 model_version_id=effective_model,
-                manifest=_load_manifest_for_claim(self.settings, run),
-                # Strictly FLAIR + T1ce only; never leak gt_mask_file_id.
+                manifest=manifest,
+                # Strictly MRI inputs only; never leak gt_mask_file_id.
                 files=[
                     WorkerInputFile(
-                        volume_id=flair_row.id,
-                        file_id=flair_row.id,
-                        modality="flair",
-                        sha256=flair_row.sha256,
+                        volume_id=file_rows[available_ids[mod]].id,  # type: ignore[index]
+                        file_id=file_rows[available_ids[mod]].id,  # type: ignore[index]
+                        modality=mod,  # type: ignore[arg-type]
+                        sha256=file_rows[available_ids[mod]].sha256,  # type: ignore[index]
                         extension="nii.gz"
-                        if flair_row.media_type == "application/gzip"
+                        if file_rows[available_ids[mod]].media_type == "application/gzip"  # type: ignore[index]
                         else "nii",
-                    ),
-                    WorkerInputFile(
-                        volume_id=t1ce_row.id,
-                        file_id=t1ce_row.id,
-                        modality="t1ce",
-                        sha256=t1ce_row.sha256,
-                        extension="nii.gz"
-                        if t1ce_row.media_type == "application/gzip"
-                        else "nii",
-                    ),
+                    )
+                    for mod in selected_modalities
                 ],
             )
             self.db.commit()
@@ -739,7 +875,17 @@ class AdminBenchmarkService:
         if run is None:
             return None
         # Security boundary: gt_mask_file_id must never be downloadable by any worker.
-        if file_id not in {run.flair_file_id, run.t1ce_file_id}:
+        allowed_ids = {
+            fid
+            for fid in (
+                run.flair_file_id,
+                run.t1ce_file_id,
+                run.t1_file_id,
+                run.t2_file_id,
+            )
+            if fid is not None
+        }
+        if file_id not in allowed_ids:
             raise AppError(
                 status_code=404,
                 code="file_not_found",

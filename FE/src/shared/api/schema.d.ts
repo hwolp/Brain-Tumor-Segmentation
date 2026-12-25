@@ -921,6 +921,16 @@ export interface components {
             /** Has Pred Mask */
             has_pred_mask: boolean;
             /**
+             * Has T1
+             * @default false
+             */
+            has_t1: boolean;
+            /**
+             * Has T2
+             * @default false
+             */
+            has_t2: boolean;
+            /**
              * Id
              * Format: uuid
              */
@@ -1188,6 +1198,8 @@ export interface components {
             is_active: boolean;
             /** Name */
             name: string;
+            /** Required Modalities */
+            required_modalities?: ("flair" | "t1ce" | "t1" | "t2")[];
             /** Verified */
             verified: boolean;
             /** Version */
@@ -1431,8 +1443,12 @@ export interface components {
             gt_mask: string;
             /** Notes */
             notes?: string | null;
+            /** T1 */
+            t1?: string | null;
             /** T1Ce */
             t1ce: string;
+            /** T2 */
+            t2?: string | null;
             /** Target Worker Id */
             target_worker_id: string;
             /** Title */
@@ -1460,7 +1476,7 @@ export interface components {
              * Modality
              * @enum {string}
              */
-            modality: "flair" | "t1ce";
+            modality: "flair" | "t1ce" | "t1" | "t2";
         };
         /**
          * CaseCreateRequest
@@ -2151,6 +2167,8 @@ export interface components {
             accepting_jobs: boolean;
             /** Active Model Id */
             active_model_id: string | null;
+            /** Required Modalities */
+            required_modalities?: ("flair" | "t1ce" | "t1" | "t2")[];
             /**
              * Updated At
              * Format: date-time
@@ -2244,7 +2262,7 @@ export interface components {
              * Modality
              * @enum {string}
              */
-            modality: "flair" | "t1ce";
+            modality: "flair" | "t1ce" | "t1" | "t2";
             /**
              * Model Profile Compatible
              * @default false
@@ -2367,7 +2385,7 @@ export interface components {
              * Modality
              * @enum {string}
              */
-            modality: "flair" | "t1ce";
+            modality: "flair" | "t1ce" | "t1" | "t2";
             /** Sha256 */
             sha256: string;
             /**
@@ -2793,7 +2811,7 @@ export interface operations {
             header?: never;
             path: {
                 benchmark_id: string;
-                artifact: "flair" | "t1ce" | "gt_mask" | "pred_mask";
+                artifact: "flair" | "t1ce" | "t1" | "t2" | "gt_mask" | "pred_mask";
             };
             cookie?: never;
         };

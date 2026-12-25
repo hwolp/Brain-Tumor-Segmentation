@@ -8,10 +8,11 @@ import {
   fetchAdminBenchmarkDetail,
   fetchAdminBenchmarks,
   fetchAdminWorkers,
+  fetchSystemAvailability,
 } from '@/shared/api/endpoints';
 import { normalizeApiError } from '@/shared/api/errors';
 import { useQueryErrorToast } from '@/shared/api/useQueryErrorToast';
-import type { AdminBenchmarkSummaryDto } from '@/shared/api/types';
+import type { AdminBenchmarkSummaryDto, VolumeModality } from '@/shared/api/types';
 import { formatDateTimeVN } from '@/shared/lib/datetime';
 import { useUrlListParams } from '@/shared/lib/urlQuery';
 import {
@@ -52,10 +53,14 @@ export function AdminBenchmarksPage() {
   const [targetWorkerId, setTargetWorkerId] = React.useState('');
   const [flairFile, setFlairFile] = React.useState<File | null>(null);
   const [t1ceFile, setT1ceFile] = React.useState<File | null>(null);
+  const [t1File, setT1File] = React.useState<File | null>(null);
+  const [t2File, setT2File] = React.useState<File | null>(null);
   const [gtMaskFile, setGtMaskFile] = React.useState<File | null>(null);
 
   const flairInputRef = React.useRef<HTMLInputElement | null>(null);
   const t1ceInputRef = React.useRef<HTMLInputElement | null>(null);
+  const t1InputRef = React.useRef<HTMLInputElement | null>(null);
+  const t2InputRef = React.useRef<HTMLInputElement | null>(null);
   const gtMaskInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
@@ -79,6 +84,19 @@ export function AdminBenchmarksPage() {
     refetchInterval: 15000,
     refetchIntervalInBackground: false,
   });
+
+  const availabilityQuery = useQuery({
+    queryKey: ['admin', user?.id ?? 'anon', 'system-availability', { fixtureMode }],
+    queryFn: ({ signal }) => fetchSystemAvailability({ signal, fixtureMode }),
+    refetchInterval: 15000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+
+  const requiredModalities: VolumeModality[] =
+    availabilityQuery.data?.required_modalities ?? ['flair', 't1ce', 't1', 't2'];
+  const requiresT1 = requiredModalities.includes('t1');
+  const requiresT2 = requiredModalities.includes('t2');
 
   React.useEffect(() => {
     const workers = workersQuery.data ?? [];
@@ -131,7 +149,12 @@ export function AdminBenchmarksPage() {
   const createMutation = useMutation({
     mutationFn: () => {
       if (!flairFile || !t1ceFile || !gtMaskFile) {
-        throw new Error('Vui lòng chọn đủ 3 tệp FLAIR, T1ce và Nhãn bác sĩ (seg).');
+        throw new Error('Vui lòng chọn đủ tệp FLAIR, T1ce và Nhãn bác sĩ (seg).');
+      }
+      if ((requiresT1 && !t1File) || (requiresT2 && !t2File)) {
+        throw new Error(
+          'Mô hình ResNet34-FiLM V2 yêu cầu tải lên đủ 4 xung MRI: FLAIR, T1ce, T1, T2 và Nhãn bác sĩ (seg).',
+        );
       }
       return createAdminBenchmark(
         {
@@ -140,6 +163,8 @@ export function AdminBenchmarksPage() {
           notes: notes.trim() || undefined,
           flair: flairFile,
           t1ce: t1ceFile,
+          t1: t1File,
+          t2: t2File,
           gtMask: gtMaskFile,
         },
         { fixtureMode },
@@ -150,9 +175,13 @@ export function AdminBenchmarksPage() {
       setNotes('');
       setFlairFile(null);
       setT1ceFile(null);
+      setT1File(null);
+      setT2File(null);
       setGtMaskFile(null);
       if (flairInputRef.current) flairInputRef.current.value = '';
       if (t1ceInputRef.current) t1ceInputRef.current.value = '';
+      if (t1InputRef.current) t1InputRef.current.value = '';
+      if (t2InputRef.current) t2InputRef.current.value = '';
       if (gtMaskInputRef.current) gtMaskInputRef.current.value = '';
       setSelectedId(created.id);
       await queryClient.invalidateQueries({
@@ -210,7 +239,13 @@ export function AdminBenchmarksPage() {
   const canSubmit =
     title.trim().length > 0 &&
     targetWorkerId.trim().length > 0 &&
-    Boolean(flairFile && t1ceFile && gtMaskFile) &&
+    Boolean(
+      flairFile &&
+        t1ceFile &&
+        gtMaskFile &&
+        (!requiresT1 || t1File) &&
+        (!requiresT2 || t2File),
+    ) &&
     !createMutation.isPending;
 
   const columns: DataTableColumn<AdminBenchmarkSummaryDto>[] = [
@@ -337,7 +372,11 @@ export function AdminBenchmarksPage() {
             Kiểm định &amp; So sánh AI với Nhãn Bác sĩ
           </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Tải lên 2 xung FLAIR + T1ce và tệp nhãn chuẩn (seg.nii) để chấm điểm trực tiếp từng AI Worker. Dữ liệu tách biệt hoàn toàn khỏi hồ sơ bệnh nhân.
+            Tải lên {requiredModalities.length} xung{' '}
+            {requiredModalities
+              .map((m) => (m === 't1ce' ? 'T1ce' : m.toUpperCase()))
+              .join(' + ')}{' '}
+            và tệp nhãn chuẩn (seg.nii) để chấm điểm trực tiếp từng AI Worker. Dữ liệu tách biệt hoàn toàn khỏi hồ sơ bệnh nhân.
           </p>
         </div>
 
@@ -443,6 +482,32 @@ export function AdminBenchmarksPage() {
             )}
           </FormField>
 
+          <FormField id="bench-t1" label="Xung T1 (.nii / .nii.gz)" required={requiresT1}>
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                ref={t1InputRef}
+                type="file"
+                accept=".nii,.nii.gz,.gz"
+                onChange={(e) => setT1File(e.target.files?.[0] ?? null)}
+                className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
+              />
+            )}
+          </FormField>
+
+          <FormField id="bench-t2" label="Xung T2 (.nii / .nii.gz)" required={requiresT2}>
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                ref={t2InputRef}
+                type="file"
+                accept=".nii,.nii.gz,.gz"
+                onChange={(e) => setT2File(e.target.files?.[0] ?? null)}
+                className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
+              />
+            )}
+          </FormField>
+
           <FormField
             id="bench-gt"
             label="Nhãn chuẩn bác sĩ seg (.nii / .nii.gz — nhãn BraTS {0, 1, 2, 4})"
@@ -465,7 +530,7 @@ export function AdminBenchmarksPage() {
               <Textarea
                 {...controlProps}
                 rows={2}
-                placeholder="Ví dụ: Đánh giá checkpoint ep136 trên ca BraTS 001..."
+                placeholder="Ví dụ: Đánh giá checkpoint resnet34-film-v2 trên ca BraTS 001..."
                 value={notes}
                 maxLength={2000}
                 onChange={(e) => setNotes(e.target.value)}

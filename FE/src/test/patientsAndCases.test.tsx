@@ -1645,4 +1645,129 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
       expect(screen.getByText('Đã kiểm tra vùng lõi u')).toBeInTheDocument();
     });
   });
+
+  it('renders all 4 MRI upload slots (FLAIR, T1ce, T1, T2) and uploads T1/T2 sequentially', async () => {
+    const xhrMock = installMockXhr();
+
+    let caseState: CaseDto = {
+      id: 'case-4mri-1',
+      patient_id: 'pat-1',
+      study_date: '2026-05-15',
+      notes: null,
+      reference_volume_id: null,
+      readiness: 'missing_inputs',
+      is_inputs_locked: false,
+      can_run_inference: false,
+      blocking_reasons: ['Thiếu xung T1', 'Thiếu xung T2'],
+      latest_mask_version_id: null,
+      created_at: '2026-05-15T00:00:00Z',
+      updated_at: '2026-05-15T00:00:00Z',
+    };
+    let volumes: VolumeDto[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const health = createHealthResponse(url);
+      if (health) return health;
+      if (url.endsWith('/api/v1/system/availability')) {
+        return jsonResponse({
+          accepting_jobs: true,
+          worker_online: true,
+          active_model_id: 'tda-resnet34-4mri-film:v2-ep12',
+          required_modalities: ['flair', 't1ce', 't1', 't2'],
+          updated_at: '2026-05-15T00:00:00Z',
+        });
+      }
+      if (url.endsWith('/api/v1/cases/case-4mri-1')) {
+        return jsonResponse(caseState);
+      }
+      if (url.endsWith('/api/v1/cases/case-4mri-1/volumes')) {
+        return jsonResponse(volumes);
+      }
+      if (url.endsWith('/api/v1/cases/case-4mri-1/jobs')) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      if (url.endsWith('/api/v1/cases/case-4mri-1/mask-versions')) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      return jsonResponse({});
+    });
+
+    const client = createTestQueryClient();
+    renderAppAt(['/doctor/cases/case-4mri-1'], client);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Ca chụp ngày 15/05/2026' }),
+    ).toBeInTheDocument();
+
+    const t1Slot = screen.getByTestId('volume-slot-t1');
+    const t2Slot = screen.getByTestId('volume-slot-t2');
+    expect(screen.getByTestId('volume-slot-flair')).toBeInTheDocument();
+    expect(screen.getByTestId('volume-slot-t1ce')).toBeInTheDocument();
+
+    const t1File = new File(['t1-bytes'], 'patient_t1.nii.gz');
+    const t2File = new File(['t2-bytes'], 'patient_t2.nii.gz');
+
+    fireEvent.change(within(t1Slot).getByLabelText(/Chọn tệp Xung T1/i), {
+      target: { files: [t1File] },
+    });
+    fireEvent.change(within(t2Slot).getByLabelText(/Chọn tệp Xung T2/i), {
+      target: { files: [t2File] },
+    });
+
+    await waitFor(() => {
+      expect(xhrMock.instances).toHaveLength(1);
+    });
+    expect(
+      await within(t2Slot).findByText(/Đang chờ hàng đợi/i),
+    ).toBeInTheDocument();
+
+    const t1Vol: VolumeDto = {
+      id: 'v-t1',
+      case_id: 'case-4mri-1',
+      modality: 't1',
+      file_id: 'f-t1',
+      filename: 'patient_t1.nii.gz',
+      validation_status: 'valid',
+      shape: [240, 240, 155],
+      spacing_mm: [1, 1, 1],
+      affine: null,
+      orientation: 'RAS',
+      size_bytes: 1024,
+      sha256: 'sha-t1',
+    };
+    volumes = [t1Vol];
+    caseState = { ...caseState, reference_volume_id: t1Vol.id };
+
+    act(() => {
+      xhrMock.instances[0]!.emitSuccess(t1Vol, 201);
+    });
+
+    await waitFor(() => {
+      expect(xhrMock.instances).toHaveLength(2);
+    });
+
+    const t2Vol: VolumeDto = {
+      id: 'v-t2',
+      case_id: 'case-4mri-1',
+      modality: 't2',
+      file_id: 'f-t2',
+      filename: 'patient_t2.nii.gz',
+      validation_status: 'valid',
+      shape: [240, 240, 155],
+      spacing_mm: [1, 1, 1],
+      affine: null,
+      orientation: 'RAS',
+      size_bytes: 1024,
+      sha256: 'sha-t2',
+    };
+    volumes = [t1Vol, t2Vol];
+
+    act(() => {
+      xhrMock.instances[1]!.emitSuccess(t2Vol, 201);
+    });
+
+    expect(await within(t1Slot).findByText('patient_t1.nii.gz')).toBeInTheDocument();
+    expect(await within(t2Slot).findByText('patient_t2.nii.gz')).toBeInTheDocument();
+  });
 });

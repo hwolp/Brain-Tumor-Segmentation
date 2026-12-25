@@ -28,3 +28,26 @@ services:
     #         - driver: nvidia
     #           count: 1
     #           capabilities: [gpu]
+
+  ai-worker-v2-et-global:
+    profiles: ["v2-et-global"]
+    build:
+      context: ./BE
+      dockerfile: Dockerfile.worker
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu124}
+    restart: unless-stopped
+    env_file:
+      - path: ./BE/worker.env
+        required: false
+    environment:
+      WORKER_API_BASE_URL: ${WORKER_API_BASE_URL:-http://host.docker.internal:8000}
+      WORKER_TOKEN: ${WORKER_TOKEN:-}
+      WORKER_ID: ${WORKER_V2_ET_GLOBAL_ID:-worker-v2-et-global}
+      WORKER_DEVICE: ${WORKER_DEVICE:-auto}
+      WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-5}
+      MODEL_MANIFEST_PATH: /app/worker/manifest_v2_et_global.json
+      MODEL_CHECKPOINT_PATH: /models/best_et_global.pt
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ${HOST_V2_ET_GLOBAL_CHECKPOINT_PATH:-./models/best_et_global.pt}:/models/best_et_global.pt:ro

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from app.schemas.common import UTCDatetime
 from app.schemas.jobs import JobStage, JobState
 
-BenchmarkArtifactKind = Literal["flair", "t1ce", "gt_mask", "pred_mask"]
+BenchmarkArtifactKind = Literal["flair", "t1ce", "t1", "t2", "gt_mask", "pred_mask"]
 
 
 class BenchmarkRegionMetricsOut(BaseModel):
@@ -77,6 +77,8 @@ class AdminBenchmarkDetailOut(AdminBenchmarkSummaryOut):
     metrics: BenchmarkMetricsOut | None
     coverage: dict[str, Any] | None
     has_pred_mask: bool
+    has_t1: bool = False
+    has_t2: bool = False
     created_by_username: str
 
 

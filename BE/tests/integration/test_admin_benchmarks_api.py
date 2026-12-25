@@ -151,6 +151,10 @@ def _build_valid_upload_files(
     flair[50:60, 50:60, z_idx] = 2.0
     t1ce = np.zeros(_CASE_SHAPE, dtype=np.float32)
     t1ce[50:60, 50:60, 70] = 3.5
+    t1 = np.zeros(_CASE_SHAPE, dtype=np.float32)
+    t1[50:60, 50:60, 70] = 1.5
+    t2 = np.zeros(_CASE_SHAPE, dtype=np.float32)
+    t2[50:60, 50:60, 70] = 2.5
 
     gt = np.zeros(_CASE_SHAPE, dtype=np.uint8)
     if gt_labels:
@@ -166,6 +170,8 @@ def _build_valid_upload_files(
     return {
         "flair": ("case_flair.nii.gz", _make_nifti_gz_bytes(flair), "application/gzip"),
         "t1ce": ("case_t1ce.nii.gz", _make_nifti_gz_bytes(t1ce), "application/gzip"),
+        "t1": ("case_t1.nii.gz", _make_nifti_gz_bytes(t1), "application/gzip"),
+        "t2": ("case_t2.nii.gz", _make_nifti_gz_bytes(t2), "application/gzip"),
         "gt_mask": ("case_seg.nii.gz", _make_nifti_gz_bytes(gt), "application/gzip"),
     }
 
@@ -298,7 +304,7 @@ def test_benchmark_worker_targeting_isolation_e2e_scoring_and_delete(
     )
     assert claim_b.status_code == 204
 
-    # Worker A receives the benchmark with ONLY flair and t1ce (never gt_mask!)
+    # Worker A receives the benchmark with flair, t1ce, t1, and t2 (never gt_mask!)
     claim_a = bench_client.post(
         "/api/v1/internal/worker/claim",
         headers=_worker_headers(),
@@ -308,7 +314,7 @@ def test_benchmark_worker_targeting_isolation_e2e_scoring_and_delete(
     claim = claim_a.json()
     assert claim["job_id"] == bench_id
     modalities = [f["modality"] for f in claim["files"]]
-    assert modalities == ["flair", "t1ce"]
+    assert modalities == ["flair", "t1ce", "t1", "t2"]
 
     # Worker reports active_jobs == 1 while benchmark is running
     workers_resp = bench_client.get("/api/v1/admin/workers", headers=admin_headers)
@@ -402,12 +408,14 @@ def test_benchmark_worker_targeting_isolation_e2e_scoring_and_delete(
     assert detail["completed_slices"] == 155
     assert detail["total_slices"] == 155
     assert detail["has_pred_mask"] is True
+    assert detail["has_t1"] is True
+    assert detail["has_t2"] is True
     assert detail["mean_dice_brats"] == 1.0
     assert detail["metrics"]["best_slice_z"] == 70
     assert detail["metrics"]["crop_capture"]["capture_recall"] == 1.0
 
-    # Admin can download all 4 visual artifacts (flair, t1ce, gt_mask, pred_mask)
-    for artifact in ("flair", "t1ce", "gt_mask", "pred_mask"):
+    # Admin can download all 6 visual artifacts (flair, t1ce, t1, t2, gt_mask, pred_mask)
+    for artifact in ("flair", "t1ce", "t1", "t2", "gt_mask", "pred_mask"):
         art_resp = bench_client.get(
             f"/api/v1/admin/benchmarks/{bench_id}/files/{artifact}",
             headers=admin_headers,
@@ -415,13 +423,13 @@ def test_benchmark_worker_targeting_isolation_e2e_scoring_and_delete(
         assert art_resp.status_code == 200
         assert art_resp.headers["cache-control"] == "no-store"
 
-    # Delete succeeds once finished and marks all 5 StoredFiles deleted
+    # Delete succeeds once finished and marks all 7 StoredFiles deleted
     del_resp = bench_client.delete(
         f"/api/v1/admin/benchmarks/{bench_id}", headers=admin_headers
     )
     assert del_resp.status_code == 200
     assert del_resp.json()["status"] == "deleted"
-    assert del_resp.json()["files_cleaned"] == 5
+    assert del_resp.json()["files_cleaned"] == 7
 
     bench_db.expire_all()
     remaining_files = bench_db.scalars(

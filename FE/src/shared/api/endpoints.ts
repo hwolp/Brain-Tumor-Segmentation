@@ -462,6 +462,8 @@ export async function createAdminBenchmark(
     notes?: string;
     flair: File;
     t1ce: File;
+    t1?: File | null;
+    t2?: File | null;
     gtMask: File;
   },
   options: { fixtureMode?: boolean } = {},
@@ -477,6 +479,12 @@ export async function createAdminBenchmark(
   }
   form.append('flair', payload.flair);
   form.append('t1ce', payload.t1ce);
+  if (payload.t1) {
+    form.append('t1', payload.t1);
+  }
+  if (payload.t2) {
+    form.append('t2', payload.t2);
+  }
   form.append('gt_mask', payload.gtMask);
 
   return apiRequest<AdminBenchmarkDetailDto>('/admin/benchmarks', {

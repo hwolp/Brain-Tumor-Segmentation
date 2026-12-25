@@ -146,6 +146,17 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(ensure_postgres_ready: str) -> 
         assert "ux_volumes_case_modality_active" in {
             i["name"] for i in inspector.get_indexes("volumes")
         }
+        vol_checks = {c["name"]: c for c in inspector.get_check_constraints("volumes")}
+        assert "ck_volumes_modality" in vol_checks
+        assert "'t1'" in vol_checks["ck_volumes_modality"]["sqltext"]
+        assert "'t2'" in vol_checks["ck_volumes_modality"]["sqltext"]
+        bench_cols = {col["name"] for col in inspector.get_columns("admin_benchmark_runs")}
+        assert {"t1_file_id", "t2_file_id"} <= bench_cols
+        bench_indexes = {i["name"] for i in inspector.get_indexes("admin_benchmark_runs")}
+        assert {
+            "ix_admin_benchmark_runs_t1_file_id",
+            "ix_admin_benchmark_runs_t2_file_id",
+        } <= bench_indexes
         assert "ck_mask_versions_source" in {
             c["name"] for c in inspector.get_check_constraints("mask_versions")
         }
@@ -167,6 +178,10 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(ensure_postgres_ready: str) -> 
         assert state_check_name is not None
         assert "queued" in job_checks[state_check_name]["sqltext"]
 
+        # Clear leftover test rows before downgrading 0009's 4-MRI check constraint
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE TABLE public.volumes CASCADE"))
+
         # Full downgrade to base removes all P1-P6 tables
         command.downgrade(cfg, "base")
         inspector = inspect(engine)
@@ -181,6 +196,12 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(ensure_postgres_ready: str) -> 
         }
         assert "ux_inference_jobs_active_case" in {
             i["name"] for i in inspector.get_indexes("inference_jobs")
+        }
+        assert "ck_volumes_modality" in {
+            c["name"] for c in inspector.get_check_constraints("volumes")
+        }
+        assert {"t1_file_id", "t2_file_id"} <= {
+            col["name"] for col in inspector.get_columns("admin_benchmark_runs")
         }
         with engine.connect() as conn:
             seeded = conn.execute(

@@ -4,6 +4,7 @@ import { downloadAdminBenchmarkArtifactBuffer } from '@/shared/api/endpoints';
 import type {
   AdminBenchmarkDetailDto,
   BenchmarkRegionMetricsDto,
+  VolumeModality,
 } from '@/shared/api/types';
 import { formatDateTimeVN } from '@/shared/lib/datetime';
 import {
@@ -193,9 +194,18 @@ interface VolumeBuffersState {
   affine: number[][];
   flair: Float32Array | null;
   t1ce: Float32Array | null;
+  t1: Float32Array | null;
+  t2: Float32Array | null;
   gtMask: Uint8Array;
   predMask: Uint8Array;
 }
+
+const MODALITY_LABELS: Record<VolumeModality, string> = {
+  flair: 'FLAIR',
+  t1ce: 'T1ce',
+  t1: 'T1',
+  t2: 'T2',
+};
 
 export interface BenchmarkComparisonPanelProps {
   detail: AdminBenchmarkDetailDto;
@@ -209,7 +219,7 @@ export function BenchmarkComparisonPanel({
   const [viewMode, setViewMode] = React.useState<'side-by-side' | 'error-map'>(
     'side-by-side',
   );
-  const [baseModality, setBaseModality] = React.useState<'flair' | 't1ce'>('flair');
+  const [baseModality, setBaseModality] = React.useState<VolumeModality>('flair');
   const [plane, setPlane] = React.useState<SlicePlaneType>('axial');
   const [sliceIndex, setSliceIndex] = React.useState<number>(
     detail.metrics?.best_slice_z ?? Math.floor((detail.shape?.[2] ?? 155) / 2),
@@ -239,6 +249,7 @@ export function BenchmarkComparisonPanel({
     setShowVisual(false);
     setBuffers(null);
     setVisualError(null);
+    setBaseModality('flair');
     setPlane('axial');
     setSliceIndex(
       detail.metrics?.best_slice_z ?? Math.floor((detail.shape?.[2] ?? 155) / 2),
@@ -248,7 +259,7 @@ export function BenchmarkComparisonPanel({
   }, [detail.id, detail.metrics?.best_slice_z, detail.shape]);
 
   const loadVisualBuffers = React.useCallback(
-    async (modality: 'flair' | 't1ce') => {
+    async (modality: VolumeModality) => {
       if (detail.state !== 'succeeded' || !detail.has_pred_mask) return;
       if (fixtureMode) {
         setVisualError(
@@ -260,29 +271,16 @@ export function BenchmarkComparisonPanel({
       setVisualError(null);
       try {
         if (buffers && buffers.benchmarkId === detail.id) {
-          if (modality === 't1ce' && !buffers.t1ce) {
-            const t1ceRaw = await downloadAdminBenchmarkArtifactBuffer(
+          if (!buffers[modality]) {
+            const modRaw = await downloadAdminBenchmarkArtifactBuffer(
               detail.id,
-              't1ce',
+              modality,
               { fixtureMode },
             );
-            const parsedT1ce = await parseNiftiVolume(t1ceRaw);
+            const parsedMod = await parseNiftiVolume(modRaw);
             setBuffers((prev) =>
               prev && prev.benchmarkId === detail.id
-                ? { ...prev, t1ce: parsedT1ce.data }
-                : prev,
-            );
-          }
-          if (modality === 'flair' && !buffers.flair) {
-            const flairRaw = await downloadAdminBenchmarkArtifactBuffer(
-              detail.id,
-              'flair',
-              { fixtureMode },
-            );
-            const parsedFlair = await parseNiftiVolume(flairRaw);
-            setBuffers((prev) =>
-              prev && prev.benchmarkId === detail.id
-                ? { ...prev, flair: parsedFlair.data }
+                ? { ...prev, [modality]: parsedMod.data }
                 : prev,
             );
           }
@@ -308,6 +306,8 @@ export function BenchmarkComparisonPanel({
           affine: mriParsed.affine,
           flair: modality === 'flair' ? mriParsed.data : null,
           t1ce: modality === 't1ce' ? mriParsed.data : null,
+          t1: modality === 't1' ? mriParsed.data : null,
+          t2: modality === 't2' ? mriParsed.data : null,
           gtMask: toUint8Mask(gtParsed.data),
           predMask: toUint8Mask(predParsed.data),
         });
@@ -327,10 +327,18 @@ export function BenchmarkComparisonPanel({
 
   const activeMriBuffer =
     buffers && buffers.benchmarkId === detail.id
-      ? baseModality === 'flair'
-        ? buffers.flair
-        : buffers.t1ce
+      ? buffers[baseModality]
       : null;
+
+  const availableBaseModalities: VolumeModality[] = React.useMemo(
+    () => [
+      'flair',
+      't1ce',
+      ...(detail.has_t1 ? (['t1'] as const) : []),
+      ...(detail.has_t2 ? (['t2'] as const) : []),
+    ],
+    [detail.has_t1, detail.has_t2],
+  );
 
   const autoWindowLevel = React.useMemo(
     () =>
@@ -617,7 +625,7 @@ export function BenchmarkComparisonPanel({
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-[var(--color-muted)]">Ảnh nền:</span>
-              {(['flair', 't1ce'] as const).map((mod) => (
+              {availableBaseModalities.map((mod) => (
                 <Button
                   key={mod}
                   size="sm"
@@ -628,7 +636,7 @@ export function BenchmarkComparisonPanel({
                     void loadVisualBuffers(mod);
                   }}
                 >
-                  {mod === 'flair' ? 'FLAIR' : 'T1ce'}
+                  {MODALITY_LABELS[mod]}
                 </Button>
               ))}
               {visualLoading && <Loader2 className="size-4 animate-spin" />}

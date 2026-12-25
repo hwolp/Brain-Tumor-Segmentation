@@ -59,7 +59,7 @@ class MultipartIngressLimitMiddleware:
         self.app = app
         self.max_bytes = max_bytes
         self.benchmark_max_bytes = (
-            benchmark_max_bytes if benchmark_max_bytes is not None else max_bytes * 3
+            benchmark_max_bytes if benchmark_max_bytes is not None else max_bytes * 5
         )
 
     async def _send_413(self, scope: Scope, send: Send) -> None:
@@ -275,7 +275,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             resolved_settings.MAX_UPLOAD_BYTES + resolved_settings.MAX_MULTIPART_OVERHEAD_BYTES
         ),
         benchmark_max_bytes=(
-            resolved_settings.MAX_UPLOAD_BYTES * 3
+            resolved_settings.MAX_UPLOAD_BYTES * 5
             + resolved_settings.MAX_MULTIPART_OVERHEAD_BYTES
         ),
     )

@@ -491,6 +491,9 @@ describe('P4 NIfTI-1 Codec, Geometry & MaskEditorEngine', () => {
   it('generates deterministic asymmetric synthetic brain volumes', () => {
     const synth = createSyntheticBrainVolumes([48, 48, 24]);
     expect(synth.flair.length).toBe(48 * 48 * 24);
+    expect(synth.t1ce.length).toBe(48 * 48 * 24);
+    expect(synth.t1.length).toBe(48 * 48 * 24);
+    expect(synth.t2.length).toBe(48 * 48 * 24);
     expect(synth.aiMask.some((v) => v === 1)).toBe(true);
     expect(synth.aiMask.some((v) => v === 2)).toBe(true);
     expect(synth.aiMask.some((v) => v === 4)).toBe(true);
@@ -1939,12 +1942,15 @@ describe('P4 ViewerWorkspacePage Interactive Flows (QA-MASK-02/04/05)', () => {
     vi.stubGlobal('ResizeObserver', MockResizeObserver);
     try {
       renderViewer();
-      await waitFor(() => {
-        expect(screen.getByTestId('mri-viewer-workspace')).toHaveAttribute(
-          'data-volume-status',
-          'ready',
-        );
-      });
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('mri-viewer-workspace')).toHaveAttribute(
+            'data-volume-status',
+            'ready',
+          );
+        },
+        { timeout: 5000 },
+      );
       const editCanvas = screen
         .getByTestId('pane-axial-editable')
         .querySelector('canvas')!;
@@ -2071,5 +2077,28 @@ describe('P4 ViewerWorkspacePage Interactive Flows (QA-MASK-02/04/05)', () => {
         screen.getByText(/Ghi chú:\s*Ghi chú mới từ Viewer/),
       ).toBeInTheDocument();
     });
+  });
+
+  it('supports switching across all 4 MRI modalities (flair, t1ce, t1, t2) in fixture mode', async () => {
+    const user = userEvent.setup();
+    renderViewer();
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('mri-viewer-workspace')).toHaveAttribute(
+          'data-volume-status',
+          'ready',
+        );
+      },
+      { timeout: 5000 },
+    );
+
+    for (const mod of ['flair', 't1ce', 't1', 't2'] as const) {
+      const btn = screen.getByRole('button', { name: mod });
+      expect(btn).toBeEnabled();
+      await user.click(btn);
+      expect(useViewerStore.getState().modality).toBe(mod);
+      expect(btn).toHaveAttribute('aria-pressed', 'true');
+    }
   });
 });

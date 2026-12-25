@@ -1,0 +1,174 @@
+{
+  "model_id": "tda-resnet34-4mri-film",
+  "display_name": "TDA-ResNet34-FiLM V2 (4 MRI + 4 TDA - Best ET Global ep23)",
+  "version": "v2-ep23-et-global",
+  "pipeline_version": "tda-resnet34-4mri-film-2d-v2",
+  "verification_status": "verified",
+  "checkpoint_sha256": "31219e09a6731382c565c13a52abbafdf3e05315f599c0ae34efd371ec37b2a6",
+  "checkpoint_env_var": "MODEL_CHECKPOINT_PATH",
+  "default_checkpoint_path": "C:/Users/ADMIN/Downloads/best_et_global.pt",
+  "architecture": {
+    "class_name": "DualBranchTDAFiLMUNet",
+    "state_dict_key": "model",
+    "in_channels": 8,
+    "mri_channels": 4,
+    "tda_channels": 4,
+    "num_classes": 4,
+    "topo_dim": 64,
+    "grid_size": 32,
+    "total_parameters": 22437620,
+    "state_dict_tensor_count": 276,
+    "channel_order": [
+      "flair",
+      "t1ce",
+      "t1",
+      "t2",
+      "flair_h0_pi",
+      "flair_h1_pi",
+      "t1ce_h0_pi",
+      "t1ce_h1_pi"
+    ]
+  },
+  "required_modalities": [
+    "flair",
+    "t1ce",
+    "t1",
+    "t2"
+  ],
+  "inference_config": {
+    "use_tta": false
+  },
+  "input_profile": {
+    "name": "BraTS2020_preprocessed_axial",
+    "format": [
+      "nii",
+      "nii.gz"
+    ],
+    "ndim": 3,
+    "shape": [
+      240,
+      240,
+      155
+    ],
+    "spacing_mm": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "slice_axis": 2,
+    "geometry_tolerance_mm": 0.0001
+  },
+  "normalization": {
+    "pipeline_version": "tda-resnet34-4mri-film-2d-v2",
+    "method": "zscore_per_volume_nonzero",
+    "scope": "3d_volume",
+    "nonzero_eps": 1e-6,
+    "background_fill": 0.0,
+    "dtype": "float32"
+  },
+  "crop_config": {
+    "center_estimation": "automatic_flair_center",
+    "patch_size": 128,
+    "gaussian_sigma": 1.0,
+    "sobel_edge_weight": 0.15,
+    "threshold_method": "yen_with_p90_fallback",
+    "opening_kernel": [
+      3,
+      3
+    ],
+    "closing_kernel": [
+      5,
+      5
+    ],
+    "fill_holes": true,
+    "min_component_size": 20,
+    "empty_slice_fallback": "slice_center",
+    "clamp_to_bounds": true,
+    "outside_crop_policy": "fill_background_and_mark_unevaluated_in_coverage"
+  },
+  "tda_config": {
+    "library": "gudhi.CubicalComplex",
+    "filtration": "sublevel_top_dimensional_cells",
+    "homology_dimensions": [
+      0,
+      1
+    ],
+    "homology_coeff_field": 2,
+    "tda_input_size": 64,
+    "grid_size": 32,
+    "output_size": 128,
+    "bandwidth": 0.30,
+    "min_persistence": 0.05,
+    "birth_range": [
+      -6.0,
+      6.0
+    ],
+    "persistence_range": [
+      0.0,
+      12.0
+    ],
+    "empty_input_policy": "zeros_no_nan_inf"
+  },
+  "class_mapping": {
+    "contiguous_to_raw": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "3": 4
+    },
+    "raw_to_contiguous": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "4": 3
+    },
+    "labels": {
+      "0": "background",
+      "1": "NCR/NET",
+      "2": "ED",
+      "4": "ET"
+    },
+    "composite_regions": {
+      "WT": [
+        1,
+        2,
+        4
+      ],
+      "TC": [
+        1,
+        4
+      ],
+      "ET": [
+        4
+      ]
+    },
+    "export_dtype": "uint8"
+  },
+  "dependencies": {
+    "python": "3.13.5",
+    "torch": "2.8.0",
+    "numpy": "2.2.6",
+    "scipy": "1.16.1",
+    "nibabel": "5.4.2",
+    "gudhi": "3.13.0",
+    "scikit-image": "0.26.0",
+    "psutil": "7.0.0"
+  },
+  "training_source_reference": {
+    "notebook": "D:/Nam4/Ky1/PBL6/Demo2/TDA_SegUNet_ResNet34_4MRI_FiLM_V2.ipynb",
+    "preprocessing_module": "D:/Nam4/Ky1/PBL6/tda_seg_unet/preprocess.py",
+    "tda_module": "D:/Nam4/Ky1/PBL6/tda_seg_unet/tda.py",
+    "checkpoint_epoch": 23,
+    "region_weights": [
+      0.2,
+      0.45,
+      0.35
+    ],
+    "checkpoint_val_metrics": {
+      "wt_global": 0.9260,
+      "tc_global": 0.8877,
+      "et_global": 0.8727,
+      "tc_et_score": 0.8901
+    }
+  }
+}

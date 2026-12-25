@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.schemas.common import UTCDatetime
+from app.schemas.volume import VolumeModality
 
 JobState = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 JobStage = Literal[
@@ -56,7 +57,7 @@ class WorkerClaimRequest(WorkerHeartbeatRequest):
 class WorkerInputFile(BaseModel):
     volume_id: uuid.UUID
     file_id: uuid.UUID
-    modality: Literal["flair", "t1ce"]
+    modality: VolumeModality
     sha256: str
     extension: Literal["nii", "nii.gz"]
 
@@ -136,6 +137,9 @@ class SystemAvailabilityOut(BaseModel):
     accepting_jobs: bool
     worker_online: bool
     active_model_id: str | None
+    required_modalities: list[VolumeModality] = Field(
+        default_factory=lambda: ["flair", "t1ce", "t1", "t2"]
+    )
     updated_at: UTCDatetime
 
 
@@ -190,6 +194,9 @@ class AdminModelOut(BaseModel):
     expected_spacing_mm: list[float]
     is_active: bool
     verified: bool
+    required_modalities: list[VolumeModality] = Field(
+        default_factory=lambda: ["flair", "t1ce", "t1", "t2"]
+    )
 
 
 class AdminSettingsOut(BaseModel):

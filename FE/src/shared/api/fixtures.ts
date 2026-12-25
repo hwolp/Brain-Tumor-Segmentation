@@ -187,6 +187,46 @@ const FIXTURE_VOLUMES: VolumeDto[] = [
     size_bytes: 17_910_000,
     sha256: '9f86d081884c7d659a2feaa0c55ad015',
   },
+  {
+    id: '30000000-0000-4000-8000-000000000003',
+    case_id: FIXTURE_CASES[0]!.id,
+    modality: 't1',
+    file_id: '40000000-0000-4000-8000-000000000003',
+    filename: 'brats_sample_t1.nii.gz',
+    validation_status: 'valid',
+    validation_error: null,
+    shape: [240, 240, 155],
+    spacing_mm: [1, 1, 1],
+    affine: [
+      [1, 0, 0, -120],
+      [0, 1, 0, -120],
+      [0, 0, 1, -78],
+      [0, 0, 0, 1],
+    ],
+    orientation: 'RAS',
+    size_bytes: 17_250_000,
+    sha256: '4b227777d4dd1fc61c6f884f48641d02',
+  },
+  {
+    id: '30000000-0000-4000-8000-000000000004',
+    case_id: FIXTURE_CASES[0]!.id,
+    modality: 't2',
+    file_id: '40000000-0000-4000-8000-000000000004',
+    filename: 'brats_sample_t2.nii.gz',
+    validation_status: 'valid',
+    validation_error: null,
+    shape: [240, 240, 155],
+    spacing_mm: [1, 1, 1],
+    affine: [
+      [1, 0, 0, -120],
+      [0, 1, 0, -120],
+      [0, 0, 1, -78],
+      [0, 0, 0, 1],
+    ],
+    orientation: 'RAS',
+    size_bytes: 18_020_000,
+    sha256: 'ef2d127de37b942baad06145e54b0c61',
+  },
 ];
 
 const FIXTURE_JOBS: InferenceJobDto[] = [
@@ -375,6 +415,7 @@ export function getFixtureSystemAvailability(): SystemAvailabilityDto {
     accepting_jobs: FIXTURE_ADMIN_SETTINGS.accepting_jobs,
     worker_online: overview.overview.worker_online,
     active_model_id: activeModel?.id ?? null,
+    required_modalities: ['flair', 't1ce', 't1', 't2'],
     updated_at: new Date().toISOString(),
   };
 }
@@ -492,6 +533,7 @@ export function getFixtureAdminOverview(): {
         expected_spacing_mm: [1, 1, 1],
         is_active: true,
         verified: true,
+        required_modalities: ['flair', 't1ce', 't1', 't2'],
       },
     ],
   };
@@ -886,13 +928,20 @@ function recomputeFixtureCaseReadiness(caseItem: CaseDto): void {
   const vols = FIXTURE_VOLUMES.filter(
     (v) => v.case_id === caseItem.id && v.validation_status === 'valid',
   );
-  const hasFlair = vols.some((v) => v.modality === 'flair');
-  const hasT1ce = vols.some((v) => v.modality === 't1ce');
-  const reasons: string[] = [];
-  if (!hasFlair) reasons.push('Thiếu xung FLAIR');
-  if (!hasT1ce) reasons.push('Thiếu xung T1ce');
-  caseItem.readiness = hasFlair && hasT1ce ? 'ready' : 'missing_inputs';
-  caseItem.can_run_inference = hasFlair && hasT1ce;
+  const requiredModalities: readonly VolumeModality[] = [
+    'flair',
+    't1ce',
+    't1',
+    't2',
+  ];
+  const missing = requiredModalities.filter(
+    (mod) => !vols.some((v) => v.modality === mod),
+  );
+  const reasons = missing.map(
+    (mod) => `Thiếu xung ${mod === 't1ce' ? 'T1ce' : mod.toUpperCase()}`,
+  );
+  caseItem.readiness = missing.length === 0 ? 'ready' : 'missing_inputs';
+  caseItem.can_run_inference = missing.length === 0;
   caseItem.blocking_reasons = reasons;
   const flairVol = vols.find((v) => v.modality === 'flair');
   if (!caseItem.reference_volume_id) {
@@ -1383,6 +1432,8 @@ const FIXTURE_BENCHMARKS: AdminBenchmarkDetailDto[] = [
     },
     coverage: null,
     has_pred_mask: true,
+    has_t1: true,
+    has_t2: true,
     created_by_username: 'adminops',
   },
 ];
@@ -1434,6 +1485,8 @@ export function createFixtureAdminBenchmark(payload: {
   title: string;
   targetWorkerId: string;
   notes?: string;
+  t1?: File | null;
+  t2?: File | null;
 }): AdminBenchmarkDetailDto {
   const id = nextFixtureUuid('90000000');
   const created: AdminBenchmarkDetailDto = {
@@ -1468,6 +1521,8 @@ export function createFixtureAdminBenchmark(payload: {
     metrics: null,
     coverage: null,
     has_pred_mask: false,
+    has_t1: Boolean(payload.t1),
+    has_t2: Boolean(payload.t2),
     created_by_username: 'adminops',
   };
   FIXTURE_BENCHMARKS.unshift(created);

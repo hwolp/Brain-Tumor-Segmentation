@@ -288,7 +288,6 @@ def test_p7_full_doctor_and_admin_e2e_lifecycle(
     case_id = r_case.json()["id"]
 
     flair_bytes = _make_brats_mri_gz(modality_seed=300.0)
-    t1ce_bytes = _make_brats_mri_gz(modality_seed=240.0)
     r_flair = p7_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth(doc_a_tok),
@@ -298,13 +297,17 @@ def test_p7_full_doctor_and_admin_e2e_lifecycle(
     assert r_flair.status_code == 201, r_flair.text
     flair_vol = r_flair.json()
 
-    r_t1ce = p7_client.post(
-        f"/api/v1/cases/{case_id}/volumes",
-        headers=_auth(doc_a_tok),
-        data={"modality": "t1ce"},
-        files={"file": ("t1ce.nii.gz", t1ce_bytes, "application/gzip")},
-    )
-    assert r_t1ce.status_code == 201, r_t1ce.text
+    for mod, val in (("t1ce", 240.0), ("t1", 210.0), ("t2", 260.0)):
+        mod_bytes = _make_brats_mri_gz(modality_seed=val)
+        assert (
+            p7_client.post(
+                f"/api/v1/cases/{case_id}/volumes",
+                headers=_auth(doc_a_tok),
+                data={"modality": mod},
+                files={"file": (f"{mod}.nii.gz", mod_bytes, "application/gzip")},
+            ).status_code
+            == 201
+        )
 
     case_ready = p7_client.get(f"/api/v1/cases/{case_id}", headers=_auth(doc_a_tok)).json()
     assert case_ready["readiness"] == "ready"
@@ -483,24 +486,17 @@ def test_p7_full_doctor_and_admin_e2e_lifecycle(
         json={"study_date": date.today().isoformat(), "notes": "Case B"},
     )
     case_b_id = r_case_b.json()["id"]
-    assert (
-        p7_client.post(
-            f"/api/v1/cases/{case_b_id}/volumes",
-            headers=_auth(doc_b_tok),
-            data={"modality": "flair"},
-            files={"file": ("b_flair.nii.gz", flair_bytes, "application/gzip")},
-        ).status_code
-        == 201
-    )
-    assert (
-        p7_client.post(
-            f"/api/v1/cases/{case_b_id}/volumes",
-            headers=_auth(doc_b_tok),
-            data={"modality": "t1ce"},
-            files={"file": ("b_t1ce.nii.gz", t1ce_bytes, "application/gzip")},
-        ).status_code
-        == 201
-    )
+    for mod, val in (("flair", 300.0), ("t1ce", 240.0), ("t1", 210.0), ("t2", 260.0)):
+        mod_bytes = _make_brats_mri_gz(modality_seed=val)
+        assert (
+            p7_client.post(
+                f"/api/v1/cases/{case_b_id}/volumes",
+                headers=_auth(doc_b_tok),
+                data={"modality": mod},
+                files={"file": (f"b_{mod}.nii.gz", mod_bytes, "application/gzip")},
+            ).status_code
+            == 201
+        )
     failed_job = InferenceJob(
         case_id=uuid.UUID(case_b_id),
         doctor_id=doctor_b.id,
@@ -669,7 +665,7 @@ def test_p7_security_refresh_reuse_mid_save_expiry_conflict_and_orphan_cleanup(
         headers={**_auth(tok), "Idempotency-Key": str(uuid.uuid4())},
         json={"study_date": date.today().isoformat(), "notes": "Lease expiry case"},
     ).json()["id"]
-    for mod, val in (("flair", 300.0), ("t1ce", 240.0)):
+    for mod, val in (("flair", 300.0), ("t1ce", 240.0), ("t1", 210.0), ("t2", 260.0)):
         mod_bytes = _make_brats_mri_gz(modality_seed=val)
         assert (
             p7_client.post(
@@ -782,15 +778,20 @@ def test_p7_restart_persistence_and_storage_failure_atomicity(
             data={"modality": "flair"},
             files={"file": ("flair.nii.gz", flair_bytes, "application/gzip")},
         ).json()
-        assert (
-            client1.post(
-                f"/api/v1/cases/{case_id}/volumes",
-                headers=_auth(tok1),
-                data={"modality": "t1ce"},
-                files={"file": ("t1ce.nii.gz", t1ce_bytes, "application/gzip")},
-            ).status_code
-            == 201
-        )
+        for mod, mod_bytes in (
+            ("t1ce", t1ce_bytes),
+            ("t1", _make_brats_mri_gz(modality_seed=210.0)),
+            ("t2", _make_brats_mri_gz(modality_seed=250.0)),
+        ):
+            assert (
+                client1.post(
+                    f"/api/v1/cases/{case_id}/volumes",
+                    headers=_auth(tok1),
+                    data={"modality": mod},
+                    files={"file": (f"{mod}.nii.gz", mod_bytes, "application/gzip")},
+                ).status_code
+                == 201
+            )
         job_resp = client1.post(
             f"/api/v1/cases/{case_id}/jobs",
             headers={**_auth(tok1), "Idempotency-Key": str(uuid.uuid4())},
@@ -928,15 +929,20 @@ def test_qa_ops_02_backup_and_isolated_restore_preserves_checksums_and_revokes_s
             data={"modality": "flair"},
             files={"file": ("secret_patient_flair.nii.gz", flair_bytes, "application/gzip")},
         ).json()
-        assert (
-            client1.post(
-                f"/api/v1/cases/{case_id}/volumes",
-                headers=_auth(pre_access),
-                data={"modality": "t1ce"},
-                files={"file": ("secret_patient_t1ce.nii.gz", t1ce_bytes, "application/gzip")},
-            ).status_code
-            == 201
-        )
+        for mod, mod_bytes in (
+            ("t1ce", t1ce_bytes),
+            ("t1", _make_brats_mri_gz(modality_seed=215.0)),
+            ("t2", _make_brats_mri_gz(modality_seed=255.0)),
+        ):
+            assert (
+                client1.post(
+                    f"/api/v1/cases/{case_id}/volumes",
+                    headers=_auth(pre_access),
+                    data={"modality": mod},
+                    files={"file": (f"secret_patient_{mod}.nii.gz", mod_bytes, "application/gzip")},
+                ).status_code
+                == 201
+            )
         job = client1.post(
             f"/api/v1/cases/{case_id}/jobs",
             headers={**_auth(pre_access), "Idempotency-Key": str(uuid.uuid4())},
@@ -1016,6 +1022,8 @@ def test_qa_ops_02_backup_and_isolated_restore_preserves_checksums_and_revokes_s
         "Manual post-AI v2 note",
         "secret_patient_flair.nii.gz",
         "secret_patient_t1ce.nii.gz",
+        "secret_patient_t1.nii.gz",
+        "secret_patient_t2.nii.gz",
     ):
         assert pii not in manifest_text
     assert manifest["counts"]["committed_files"] >= 5

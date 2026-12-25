@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -45,6 +46,16 @@ class AdminBenchmarkRun(Base):
             "created_at",
         ),
         Index("ix_admin_benchmark_runs_created_at", "created_at"),
+        Index(
+            "ix_admin_benchmark_runs_t1_file_id",
+            "t1_file_id",
+            postgresql_where=text("t1_file_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_admin_benchmark_runs_t2_file_id",
+            "t2_file_id",
+            postgresql_where=text("t2_file_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -77,6 +88,12 @@ class AdminBenchmarkRun(Base):
     )
     t1ce_file_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("stored_files.id", ondelete="RESTRICT"), nullable=False
+    )
+    t1_file_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("stored_files.id", ondelete="RESTRICT"), nullable=True
+    )
+    t2_file_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("stored_files.id", ondelete="RESTRICT"), nullable=True
     )
     gt_mask_file_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("stored_files.id", ondelete="RESTRICT"), nullable=False

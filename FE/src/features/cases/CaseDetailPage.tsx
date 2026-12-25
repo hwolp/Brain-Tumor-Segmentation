@@ -75,6 +75,24 @@ function hasSegInFilename(filename: string): boolean {
   return filename.trim().toLowerCase().includes('_seg');
 }
 
+const ALL_MODALITIES: readonly VolumeModality[] = ['flair', 't1ce', 't1', 't2'];
+
+const MODALITY_TITLES: Record<VolumeModality, string> = {
+  flair: 'Xung FLAIR',
+  t1ce: 'Xung T1ce',
+  t1: 'Xung T1',
+  t2: 'Xung T2',
+};
+
+function createIdleSlotStates(): Record<VolumeModality, SlotUploadState> {
+  return {
+    flair: { status: 'idle' },
+    t1ce: { status: 'idle' },
+    t1: { status: 'idle' },
+    t2: { status: 'idle' },
+  };
+}
+
 export function CaseDetailPage() {
   const { id = '' } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -85,10 +103,7 @@ export function CaseDetailPage() {
 
   const [slotStates, setSlotStates] = React.useState<
     Record<VolumeModality, SlotUploadState>
-  >({
-    flair: { status: 'idle' },
-    t1ce: { status: 'idle' },
-  });
+  >(createIdleSlotStates);
   const abortControllerRef = React.useRef<AbortController | null>(null);
   const activeUploadModalityRef = React.useRef<VolumeModality | null>(null);
   const currentCaseIdRef = React.useRef(id);
@@ -479,8 +494,18 @@ export function CaseDetailPage() {
     data ? null : caseQuery.error,
     'Không thể tải thông tin ca chụp',
   );
-  const flairVolume = data?.volumes.find((v) => v.modality === 'flair');
-  const t1ceVolume = data?.volumes.find((v) => v.modality === 't1ce');
+  const volumesByModality = React.useMemo(() => {
+    const map: Partial<Record<VolumeModality, VolumeDto>> = {};
+    for (const vol of data?.volumes ?? []) {
+      map[vol.modality] = vol;
+    }
+    return map;
+  }, [data?.volumes]);
+  const requiredModalities: readonly VolumeModality[] =
+    availabilityQuery.data?.required_modalities ?? ALL_MODALITIES;
+  const requiredLabel = requiredModalities
+    .map((m) => (m === 't1ce' ? 'T1ce' : m.toUpperCase()))
+    .join(' + ');
   const mergedJobs = React.useMemo(() => {
     const rawJobs = data?.jobs ?? [];
     const polled = activeJobQuery.data;
@@ -660,19 +685,15 @@ export function CaseDetailPage() {
     if (activeUploadModalityRef.current !== null) {
       return;
     }
-    const isAnyUploading =
-      slotStates.flair.status === 'uploading' ||
-      slotStates.t1ce.status === 'uploading';
+    const isAnyUploading = ALL_MODALITIES.some(
+      (mod) => slotStates[mod].status === 'uploading',
+    );
     if (isAnyUploading) {
       return;
     }
 
-    const nextModality: VolumeModality | null =
-      slotStates.flair.status === 'queued'
-        ? 'flair'
-        : slotStates.t1ce.status === 'queued'
-          ? 't1ce'
-          : null;
+    const nextModality =
+      ALL_MODALITIES.find((mod) => slotStates[mod].status === 'queued') ?? null;
 
     if (nextModality) {
       const queuedState = slotStates[nextModality];
@@ -683,10 +704,7 @@ export function CaseDetailPage() {
   }, [slotStates, startUploadForSlot]);
 
   React.useEffect(() => {
-    setSlotStates({
-      flair: { status: 'idle' },
-      t1ce: { status: 'idle' },
-    });
+    setSlotStates(createIdleSlotStates());
     return () => {
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
@@ -1001,7 +1019,7 @@ export function CaseDetailPage() {
                 variant="primary"
                 size="sm"
                 disabled
-                title="Cần ít nhất 1 xung MRI hợp lệ (FLAIR hoặc T1ce) để mở Viewer"
+                title="Cần ít nhất 1 xung MRI hợp lệ (FLAIR, T1ce, T1 hoặc T2) để mở Viewer"
               >
                 <Eye className="size-4" aria-hidden="true" />
                 Mở Viewer / Chỉnh mask
@@ -1078,11 +1096,11 @@ export function CaseDetailPage() {
                     : canRunInference && !hasActiveJob
                       ? workerOffline
                         ? 'Worker đang ngoại tuyến — job sẽ xếp vào hàng đợi chờ worker'
-                        : 'Gửi ca chụp tới worker để chạy TDA-SegUNet'
+                        : 'Gửi ca chụp tới worker để chạy ResNet34-FiLM V2'
                       : blockingReasons[0] ??
                         (hasActiveJob
                           ? 'Ca chụp đã có một job đang hoạt động'
-                          : 'Cần đủ 2 xung FLAIR + T1ce hợp lệ và khớp hình học để chạy AI')
+                          : `Cần đủ ${requiredModalities.length} xung ${requiredLabel} hợp lệ và khớp hình học để chạy AI`)
                 }
                 isLoading={createJobMutation.isPending}
                 loadingText="Đang gửi job..."
@@ -1143,8 +1161,8 @@ export function CaseDetailPage() {
                     blockingReasons.length > 0
                       ? blockingReasons.join(' · ')
                       : !hasValidVolume
-                        ? 'Chưa có xung MRI hợp lệ. Cần tải lên ít nhất 1 xung để mở Viewer, và đủ FLAIR + T1ce khớp hình học để chạy AI.'
-                        : 'Đã có thể mở Viewer / chỉnh mask thủ công. Cần đủ cả FLAIR và T1ce hợp lệ, khớp hình học để chạy AI.'
+                        ? `Chưa có xung MRI hợp lệ. Cần tải lên ít nhất 1 xung để mở Viewer, và đủ ${requiredLabel} khớp hình học để chạy AI.`
+                        : `Đã có thể mở Viewer / chỉnh mask thủ công. Cần đủ cả ${requiredModalities.length} xung ${requiredLabel} hợp lệ, khớp hình học để chạy AI.`
                   }
                 />
               </div>
@@ -1152,38 +1170,25 @@ export function CaseDetailPage() {
           </section>
 
           <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <VolumeUploadSlot
-              modality="flair"
-              title="Xung FLAIR"
-              volume={flairVolume}
-              uploadState={slotStates.flair}
-              isInputsLocked={isInputsLocked}
-              lockReason={lockReason}
-              onSelectFile={handleSelectFile}
-              onConfirmSegUpload={handleConfirmSegUpload}
-              onDismissSlotState={handleDismissSlotState}
-              onCancelUpload={handleCancelUpload}
-              onRequestDeleteVolume={(vol) => {
-                setDeleteVolumeError(null);
-                setDeletingVolume(vol);
-              }}
-            />
-            <VolumeUploadSlot
-              modality="t1ce"
-              title="Xung T1ce"
-              volume={t1ceVolume}
-              uploadState={slotStates.t1ce}
-              isInputsLocked={isInputsLocked}
-              lockReason={lockReason}
-              onSelectFile={handleSelectFile}
-              onConfirmSegUpload={handleConfirmSegUpload}
-              onDismissSlotState={handleDismissSlotState}
-              onCancelUpload={handleCancelUpload}
-              onRequestDeleteVolume={(vol) => {
-                setDeleteVolumeError(null);
-                setDeletingVolume(vol);
-              }}
-            />
+            {ALL_MODALITIES.map((mod) => (
+              <VolumeUploadSlot
+                key={mod}
+                modality={mod}
+                title={MODALITY_TITLES[mod]}
+                volume={volumesByModality[mod]}
+                uploadState={slotStates[mod]}
+                isInputsLocked={isInputsLocked}
+                lockReason={lockReason}
+                onSelectFile={handleSelectFile}
+                onConfirmSegUpload={handleConfirmSegUpload}
+                onDismissSlotState={handleDismissSlotState}
+                onCancelUpload={handleCancelUpload}
+                onRequestDeleteVolume={(vol) => {
+                  setDeleteVolumeError(null);
+                  setDeletingVolume(vol);
+                }}
+              />
+            ))}
           </section>
 
           <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">

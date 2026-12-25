@@ -576,7 +576,7 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
     assert r_mis.status_code == 422
     assert r_mis.json()["error"]["code"] == "geometry_mismatch"
 
-    # 4. Matching FLAIR (32x32x16) -> reference switches to FLAIR, readiness="invalid" (non-BraTS)
+    # 4. Matching FLAIR/T1/T2 (32x32x16) -> reference switches to FLAIR, readiness="invalid"
     r_flair_small = p3_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth_header(tok),
@@ -586,25 +586,32 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
     assert r_flair_small.status_code == 201
     flair_small_id = r_flair_small.json()["id"]
 
+    small_ids = [t1ce_id, flair_small_id]
+    for extra_mod in ("t1", "t2"):
+        r_extra_small = p3_client.post(
+            f"/api/v1/cases/{case_id}/volumes",
+            headers=_auth_header(tok),
+            data={"modality": extra_mod},
+            files={"file": (f"{extra_mod}_small.nii.gz", t1ce_small, "application/gzip")},
+        )
+        assert r_extra_small.status_code == 201
+        small_ids.append(r_extra_small.json()["id"])
+
     c2 = p3_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok)).json()
     assert c2["reference_volume_id"] == flair_small_id
     assert c2["readiness"] == "invalid"
     assert c2["can_run_inference"] is False
     assert len(c2["blocking_reasons"]) >= 1
 
-    # Delete both small volumes and upload BraTS (240x240x155, 1mm) -> readiness="ready"
-    assert (
-        p3_client.delete(
-            f"/api/v1/cases/{case_id}/volumes/{flair_small_id}", headers=_auth_header(tok)
-        ).status_code
-        == 202
-    )
-    assert (
-        p3_client.delete(
-            f"/api/v1/cases/{case_id}/volumes/{t1ce_id}", headers=_auth_header(tok)
-        ).status_code
-        == 202
-    )
+    # Delete all four small volumes and upload BraTS (240x240x155, 1mm) -> readiness="ready"
+    for vol_id_to_del in small_ids:
+        assert (
+            p3_client.delete(
+                f"/api/v1/cases/{case_id}/volumes/{vol_id_to_del}",
+                headers=_auth_header(tok),
+            ).status_code
+            == 202
+        )
 
     brats_bytes = _make_nifti_gz_bytes((240, 240, 155), spacing=(1.0, 1.0, 1.0))
     r_b_flair = p3_client.post(
@@ -623,6 +630,19 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
         files={"file": ("brats_t1ce.nii.gz", brats_bytes, "application/gzip")},
     )
     assert r_b_t1ce.status_code == 201
+
+    c_partial = p3_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok)).json()
+    assert c_partial["readiness"] == "missing_inputs"
+    assert c_partial["can_run_inference"] is False
+
+    for extra_mod in ("t1", "t2"):
+        r_extra = p3_client.post(
+            f"/api/v1/cases/{case_id}/volumes",
+            headers=_auth_header(tok),
+            data={"modality": extra_mod},
+            files={"file": (f"brats_{extra_mod}.nii.gz", brats_bytes, "application/gzip")},
+        )
+        assert r_extra.status_code == 201
 
     c3 = p3_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok)).json()
     assert c3["readiness"] == "ready"

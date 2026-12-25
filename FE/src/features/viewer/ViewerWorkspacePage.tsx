@@ -287,21 +287,23 @@ export function ViewerWorkspacePage() {
 
   // Giữ các buffer 3D lớn trong ref để tránh đưa Uint8Array/Float32Array vào React state
   const engineRef = React.useRef<MaskEditorEngine>(new MaskEditorEngine());
-  const mriBuffersRef = React.useRef<{
-    flair: Float32Array | null;
-    t1ce: Float32Array | null;
-  }>({ flair: null, t1ce: null });
+  const mriBuffersRef = React.useRef<Record<VolumeModality, Float32Array | null>>({
+    flair: null,
+    t1ce: null,
+    t1: null,
+    t2: null,
+  });
   const synthAiMaskRef = React.useRef<Uint8Array | null>(null);
   const mriCacheMetaRef = React.useRef<{
     caseId: string | null;
     shapeKey: string | null;
-    fileIds: { flair: string | null; t1ce: string | null };
+    fileIds: Record<VolumeModality, string | null>;
     parsedShape: [number, number, number] | null;
     parsedAffine: number[][] | null;
   }>({
     caseId: null,
     shapeKey: null,
-    fileIds: { flair: null, t1ce: null },
+    fileIds: { flair: null, t1ce: null, t1: null, t2: null },
     parsedShape: null,
     parsedAffine: null,
   });
@@ -377,12 +379,12 @@ export function ViewerWorkspacePage() {
   React.useEffect(() => {
     if (!isAccessOrNotFoundError) return;
     engineRef.current.dispose();
-    mriBuffersRef.current = { flair: null, t1ce: null };
+    mriBuffersRef.current = { flair: null, t1ce: null, t1: null, t2: null };
     synthAiMaskRef.current = null;
     mriCacheMetaRef.current = {
       caseId: null,
       shapeKey: null,
-      fileIds: { flair: null, t1ce: null },
+      fileIds: { flair: null, t1ce: null, t1: null, t2: null },
       parsedShape: null,
       parsedAffine: null,
     };
@@ -436,12 +438,12 @@ export function ViewerWorkspacePage() {
       setDirtyPrintModalOpen(false);
       clearPendingSaveFollowUps();
       setLatestFetchSettled(true);
-      mriBuffersRef.current = { flair: null, t1ce: null };
+      mriBuffersRef.current = { flair: null, t1ce: null, t1: null, t2: null };
       synthAiMaskRef.current = null;
       mriCacheMetaRef.current = {
         caseId: null,
         shapeKey: null,
-        fileIds: { flair: null, t1ce: null },
+        fileIds: { flair: null, t1ce: null, t1: null, t2: null },
         parsedShape: null,
         parsedAffine: null,
       };
@@ -636,7 +638,7 @@ export function ViewerWorkspacePage() {
 
   const availableModalities = React.useMemo(() => {
     if (fixtureMode) {
-      return new Set<VolumeModality>(['flair', 't1ce']);
+      return new Set<VolumeModality>(['flair', 't1ce', 't1', 't2']);
     }
     const vols = (caseQuery.data?.volumes ?? []).filter(
       (v) => !v.validation_status || v.validation_status === 'valid',
@@ -648,9 +650,10 @@ export function ViewerWorkspacePage() {
   React.useEffect(() => {
     if (fixtureMode || !caseQuery.data) return;
     if (availableModalities.size > 0 && !availableModalities.has(modality)) {
-      const fallbackMod: VolumeModality = availableModalities.has('flair')
-        ? 'flair'
-        : 't1ce';
+      const fallbackMod: VolumeModality =
+        (['flair', 't1ce', 't1', 't2'] as const).find((m) =>
+          availableModalities.has(m),
+        ) ?? 'flair';
       setModality(fallbackMod);
     }
   }, [fixtureMode, caseQuery.data, availableModalities, modality, setModality]);
@@ -799,7 +802,9 @@ export function ViewerWorkspacePage() {
         mriCacheMetaRef.current.caseId !== id ||
         mriCacheMetaRef.current.shapeKey !== shapeKey ||
         !mriBuffersRef.current.flair ||
-        !mriBuffersRef.current.t1ce;
+        !mriBuffersRef.current.t1ce ||
+        !mriBuffersRef.current.t1 ||
+        !mriBuffersRef.current.t2;
 
       if (!needFixtureMri && !needMaskLoad) {
         setVolumeLoadError(null);
@@ -821,12 +826,19 @@ export function ViewerWorkspacePage() {
             mriBuffersRef.current = {
               flair: synth.flair,
               t1ce: synth.t1ce,
+              t1: synth.t1,
+              t2: synth.t2,
             };
             synthAiMaskRef.current = synth.aiMask;
             mriCacheMetaRef.current = {
               caseId: id,
               shapeKey,
-              fileIds: { flair: 'fixture-flair', t1ce: 'fixture-t1ce' },
+              fileIds: {
+                flair: 'fixture-flair',
+                t1ce: 'fixture-t1ce',
+                t1: 'fixture-t1',
+                t2: 'fixture-t2',
+              },
               parsedShape: [...volumeGeometry.shape],
               parsedAffine: volumeGeometry.affine.map((r) => [...r]),
             };
@@ -910,11 +922,11 @@ export function ViewerWorkspacePage() {
 
     const isSameCaseCache = mriCacheMetaRef.current.caseId === id;
     if (!isSameCaseCache) {
-      mriBuffersRef.current = { flair: null, t1ce: null };
+      mriBuffersRef.current = { flair: null, t1ce: null, t1: null, t2: null };
       mriCacheMetaRef.current = {
         caseId: id,
         shapeKey: null,
-        fileIds: { flair: null, t1ce: null },
+        fileIds: { flair: null, t1ce: null, t1: null, t2: null },
         parsedShape: null,
         parsedAffine: null,
       };
@@ -1059,12 +1071,12 @@ export function ViewerWorkspacePage() {
   React.useEffect(() => {
     return () => {
       engineRef.current.dispose();
-      mriBuffersRef.current = { flair: null, t1ce: null };
+      mriBuffersRef.current = { flair: null, t1ce: null, t1: null, t2: null };
       synthAiMaskRef.current = null;
       mriCacheMetaRef.current = {
         caseId: null,
         shapeKey: null,
-        fileIds: { flair: null, t1ce: null },
+        fileIds: { flair: null, t1ce: null, t1: null, t2: null },
         parsedShape: null,
         parsedAffine: null,
       };
@@ -1746,9 +1758,11 @@ export function ViewerWorkspacePage() {
   };
 
   const activeMriBuffer =
-    modality === 't1ce'
-      ? (mriBuffersRef.current.t1ce ?? mriBuffersRef.current.flair)
-      : (mriBuffersRef.current.flair ?? mriBuffersRef.current.t1ce);
+    mriBuffersRef.current[modality] ??
+    mriBuffersRef.current.flair ??
+    mriBuffersRef.current.t1ce ??
+    mriBuffersRef.current.t1 ??
+    mriBuffersRef.current.t2;
 
   const coronalSliceIndex = crosshairVoxel
     ? crosshairVoxel[coronalAxes.sliceAxis]
@@ -2326,7 +2340,7 @@ export function ViewerWorkspacePage() {
             aria-label="Chọn xung MRI"
             className="inline-flex h-7 items-center gap-0.5 rounded-lg border border-[var(--viewer-border)] bg-[var(--viewer-bg)] p-0.5"
           >
-            {(['flair', 't1ce'] as const).map((mod) => {
+            {(['flair', 't1ce', 't1', 't2'] as const).map((mod) => {
               const isModDisabled =
                 !fixtureMode &&
                 Boolean(caseQuery.data) &&

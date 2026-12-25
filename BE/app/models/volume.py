@@ -30,7 +30,7 @@ class Volume(Base):
 
     __tablename__ = "volumes"
     __table_args__ = (
-        CheckConstraint("modality IN ('flair', 't1ce')", name="modality"),
+        CheckConstraint("modality IN ('flair', 't1ce', 't1', 't2')", name="modality"),
         CheckConstraint(
             "validation_status IN ('validating', 'valid', 'invalid')",
             name="validation_status",

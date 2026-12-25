@@ -46,7 +46,7 @@ DEFAULT_CASE_DIR = Path(
 )
 DEFAULT_MANIFEST_PATH = BE_DIR / "worker" / "manifest.json"
 DEFAULT_CHECKPOINT_PATH = Path(
-    r"D:\Nam4\Ky1\PBL6\Demo2\outputs\tda_seg_unet_cce_dice\best.pt"
+    r"D:\Nam4\Ky1\PBL6\Demo2\outputs\resnet34_film_v2_live\best_tc_et.pt"
 )
 
 _FORBIDDEN_DB_NAMES = frozenset(
@@ -376,14 +376,18 @@ def run_real_worker_e2e_smoke(
         resolved_manifest_path, checkpoint_path
     )
 
-    src_flair = _find_case_modality_file(resolved_case_dir, "flair")
-    src_t1ce = _find_case_modality_file(resolved_case_dir, "t1ce")
-    for src_path in (src_flair, src_t1ce):
-        lowered = src_path.name.lower()
-        if "_seg" in lowered or "_t1." in lowered or "_t2." in lowered:
-            raise AssertionError(f"Forbidden modality/ground-truth file selected: {src_path.name}")
-
     manifest_raw = json.loads(resolved_manifest_path.read_text(encoding="utf-8"))
+    raw_modalities = manifest_raw.get("required_modalities") or ["flair", "t1ce"]
+    required_modalities = [str(m).strip().lower() for m in raw_modalities]
+    src_modalities = {
+        mod: _find_case_modality_file(resolved_case_dir, mod)
+        for mod in required_modalities
+    }
+    for src_path in src_modalities.values():
+        lowered = src_path.name.lower()
+        if "_seg" in lowered:
+            raise AssertionError(f"Forbidden ground-truth file selected: {src_path.name}")
+
     expected_pipeline_version = str(manifest_raw["pipeline_version"])
     expected_checkpoint_sha256 = str(manifest_raw["checkpoint_sha256"]).lower()
     expected_model_version_id = f"{manifest_raw['model_id']}:{manifest_raw['version']}"
@@ -424,22 +428,20 @@ def run_real_worker_e2e_smoke(
             keys_dir / "jwt-public.pem",
         )
 
-        iso_flair = isolated_inputs / src_flair.name
-        iso_t1ce = isolated_inputs / src_t1ce.name
-        shutil.copy2(src_flair, iso_flair)
-        shutil.copy2(src_t1ce, iso_t1ce)
+        iso_files: dict[str, Path] = {}
+        for mod, src_path in src_modalities.items():
+            dst = isolated_inputs / src_path.name
+            shutil.copy2(src_path, dst)
+            iso_files[mod] = dst
+        iso_flair = iso_files["flair"]
 
         isolated_names = sorted(p.name for p in isolated_inputs.iterdir())
-        assert isolated_names == sorted([src_flair.name, src_t1ce.name]), (
-            f"Isolated upload dir must contain ONLY FLAIR and T1ce, got {isolated_names}"
+        assert isolated_names == sorted(p.name for p in src_modalities.values()), (
+            f"Isolated upload dir mismatch, got {isolated_names}"
         )
-        assert not any(
-            "_seg" in name.lower() or "_t1." in name.lower() or "_t2." in name.lower()
-            for name in isolated_names
-        )
+        assert not any("_seg" in name.lower() for name in isolated_names)
 
-        flair_sha256 = _sha256_file(iso_flair)
-        t1ce_sha256 = _sha256_file(iso_t1ce)
+        file_sha256s = {mod: _sha256_file(path) for mod, path in iso_files.items()}
 
         port = _find_free_port()
         api_base_url = f"http://127.0.0.1:{port}"
@@ -600,11 +602,10 @@ def run_real_worker_e2e_smoke(
         assert case_resp.status_code == 201, case_resp.text
         case_id = case_resp.json()["id"]
 
-        # 4. Upload real FLAIR and T1ce volumes
-        for modality, file_path, expected_sha in (
-            ("flair", iso_flair, flair_sha256),
-            ("t1ce", iso_t1ce, t1ce_sha256),
-        ):
+        # 4. Upload all required MRI modality volumes
+        for modality in required_modalities:
+            file_path = iso_files[modality]
+            expected_sha = file_sha256s[modality]
             media_type = (
                 "application/gzip"
                 if file_path.name.lower().endswith(".nii.gz")
@@ -775,9 +776,12 @@ def run_real_worker_e2e_smoke(
             str(REPO_ROOT),
             REPO_ROOT.as_posix(),
             "best.pt",
+            "best_tc_et.pt",
             "manifest.json",
             "_flair.nii",
             "_t1ce.nii",
+            "_t1.nii",
+            "_t2.nii",
             "_seg",
         ]
         forbidden_pii = [
@@ -822,8 +826,7 @@ def run_real_worker_e2e_smoke(
             "status": "passed",
             "case_id": str(case_id),
             "input_hashes": {
-                "flair_sha256": flair_sha256,
-                "t1ce_sha256": t1ce_sha256,
+                f"{mod}_sha256": sha for mod, sha in file_sha256s.items()
             },
             "model": {
                 "model_version_id": worker.model_version_id,

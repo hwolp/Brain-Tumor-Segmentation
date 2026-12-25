@@ -676,11 +676,13 @@ export interface SyntheticBrainVolumes {
   shape: [number, number, number];
   flair: Float32Array;
   t1ce: Float32Array;
+  t1: Float32Array;
+  t2: Float32Array;
   aiMask: Uint8Array;
 }
 
 /**
- * Tạo khối MRI não 3D tổng hợp bất đối xứng (FLAIR, T1ce, và AI mask {0,1,2,4})
+ * Tạo khối MRI não 3D tổng hợp bất đối xứng (FLAIR, T1ce, T1, T2, và AI mask {0,1,2,4})
  * dùng cho chế độ VITE_USE_FIXTURES=true và kiểm thử định hướng L/R.
  */
 export function createSyntheticBrainVolumes(
@@ -690,6 +692,8 @@ export function createSyntheticBrainVolumes(
   const total = nx * ny * nz;
   const flair = new Float32Array(total);
   const t1ce = new Float32Array(total);
+  const t1 = new Float32Array(total);
+  const t2 = new Float32Array(total);
   const aiMask = new Uint8Array(total);
 
   const cx = nx * 0.5;
@@ -749,6 +753,8 @@ export function createSyntheticBrainVolumes(
         const cortex = r2 > 0.72 ? 420 : 620 - r2 * 140;
         let flairVal = cortex;
         let t1ceVal = r2 > 0.72 ? 520 : 580 - r2 * 80;
+        let t1Val = r2 > 0.72 ? 500 : 560 - r2 * 60;
+        let t2Val = r2 > 0.72 ? 480 : 590 - r2 * 110;
 
         // Vùng u bất đối xứng ở bán cầu trái
         const dxTumor = x - tumorCx;
@@ -758,17 +764,23 @@ export function createSyntheticBrainVolumes(
 
         if (distTumor <= edemaR) {
           flairVal = 920;
+          t2Val = 960;
           if (distTumor <= ncrR) {
             aiMask[idx] = 1; // NCR/NET
             flairVal = 380;
             t1ceVal = 290;
+            t1Val = 260;
+            t2Val = 740;
           } else if (distTumor <= coreR) {
             aiMask[idx] = 4; // ET
             flairVal = 780;
             t1ceVal = 1080;
+            t1Val = 420;
+            t2Val = 840;
           } else {
             aiMask[idx] = 2; // Edema
             t1ceVal = 460;
+            t1Val = 350;
           }
         } else {
           // Điểm mốc nhỏ ở bán cầu phải (không phải u, chỉ để phân biệt L/R)
@@ -778,11 +790,15 @@ export function createSyntheticBrainVolumes(
           if (distMarkerSq <= markerR * markerR) {
             flairVal = 840;
             t1ceVal = 840;
+            t1Val = 780;
+            t2Val = 900;
           }
         }
 
         flair[idx] = flairVal;
         t1ce[idx] = t1ceVal;
+        t1[idx] = t1Val;
+        t2[idx] = t2Val;
       }
     }
   }
@@ -791,6 +807,8 @@ export function createSyntheticBrainVolumes(
     shape: [nx, ny, nz],
     flair,
     t1ce,
+    t1,
+    t2,
     aiMask,
   };
 }

@@ -88,10 +88,15 @@ def _database_exists(psycopg_url: str, db_name: str) -> bool:
 
 
 def test_p7_real_worker_e2e_full_155_slices() -> None:
-    has_flair = _has_modality_file(DEFAULT_CASE_DIR, "flair")
-    has_t1ce = _has_modality_file(DEFAULT_CASE_DIR, "t1ce")
-    if not (has_flair and has_t1ce):
-        pytest.skip(f"BraTS20_Training_001 FLAIR/T1ce inputs not available at {DEFAULT_CASE_DIR}")
+    missing_mods = [
+        mod
+        for mod in ("flair", "t1ce", "t1", "t2")
+        if not _has_modality_file(DEFAULT_CASE_DIR, mod)
+    ]
+    if missing_mods:
+        pytest.skip(
+            f"BraTS20_Training_001 modalities {missing_mods} not available at {DEFAULT_CASE_DIR}"
+        )
     if not DEFAULT_CHECKPOINT_PATH.is_file():
         pytest.skip(f"Real checkpoint best.pt not available at {DEFAULT_CHECKPOINT_PATH}")
     if not DEFAULT_MANIFEST_PATH.is_file():

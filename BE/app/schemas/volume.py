@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.common import UTCDatetime
 
-VolumeModality = Literal["flair", "t1ce"]
+VolumeModality = Literal["flair", "t1ce", "t1", "t2"]
 VolumeValidationStatus = Literal["validating", "valid", "invalid"]
 
 

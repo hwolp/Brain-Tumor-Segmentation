@@ -53,6 +53,11 @@ from app.services.mask_version_service import (
     validate_and_canonicalize_mask,
 )
 from app.services.volume_service import resolve_effective_quotas
+from app.validators.nifti_validator import (
+    SUPPORTED_MODALITIES,
+    extract_required_modalities,
+    resolve_manifest_required_modalities,
+)
 
 LEASE_SECONDS = 90
 WORKER_ONLINE_SECONDS = 90
@@ -245,6 +250,7 @@ class InferenceJobService:
             _raise(503, "not_accepting_jobs", "Hệ thống đang tạm dừng nhận tác vụ AI mới.")
 
         model = sync_active_model(self.db, self.settings)
+        required_modalities = extract_required_modalities(model.manifest_json)
         volumes = self.volumes.list_active_for_case(case.id)
         readiness, can_run, reasons = compute_case_inference_status(
             volumes, manifest_path=_manifest_path(self.settings)
@@ -255,8 +261,17 @@ class InferenceJobService:
             v.id == case.reference_volume_id for v in volumes
         ):
             _raise(422, "invalid_reference_volume", "Ca chụp chưa có volume tham chiếu hợp lệ.")
-        if any(v.validation_status != "valid" for v in volumes if v.modality in {"flair", "t1ce"}):
-            _raise(422, "case_not_ready", "Các xung FLAIR và T1ce phải được xác thực hợp lệ.")
+        if any(
+            v.validation_status != "valid"
+            for v in volumes
+            if v.modality in set(required_modalities)
+        ):
+            required_label = ", ".join(mod.upper() for mod in required_modalities)
+            _raise(
+                422,
+                "case_not_ready",
+                f"Các xung {required_label} phải được xác thực hợp lệ.",
+            )
 
         active = self.db.scalar(
             select(InferenceJob.id).where(
@@ -481,14 +496,20 @@ class InferenceJobService:
 
     def availability(self) -> dict[str, object]:
         active_model: str | None = None
+        required_modalities = resolve_manifest_required_modalities(
+            _manifest_path(self.settings)
+        )
         try:
             manifest, _ = _read_manifest(self.settings)
+            required_modalities = extract_required_modalities(manifest)
             manifest_model_id = f"{manifest['model_id']}:{manifest['version']}"
             db_active = self.db.scalar(
                 select(ModelVersion).where(ModelVersion.is_active.is_(True)).limit(1)
             )
             if db_active is not None:
                 active_model = db_active.id if db_active.verified else None
+                if db_active.verified and db_active.manifest_json:
+                    required_modalities = extract_required_modalities(db_active.manifest_json)
             else:
                 active_model = manifest_model_id
         except AppError:
@@ -505,6 +526,7 @@ class InferenceJobService:
             "accepting_jobs": self._accepting_jobs(),
             "worker_online": worker_online,
             "active_model_id": active_model,
+            "required_modalities": list(required_modalities),
             "updated_at": datetime.now(UTC),
         }
 
@@ -543,27 +565,28 @@ class InferenceJobService:
                 if job is None:
                     break
 
+                model = self.db.get(ModelVersion, job.model_version_id)
+                if model is None or not model.verified:
+                    job.state = "failed"
+                    job.error_code = "model_unavailable"
+                    job.finished_at = now
+                    self.db.flush()
+                    continue
+
+                required_modalities = extract_required_modalities(model.manifest_json)
                 volumes = self.volumes.list_active_for_case(job.case_id)
                 required = {
                     v.modality: v
                     for v in volumes
-                    if v.modality in {"flair", "t1ce"} and v.validation_status == "valid"
+                    if v.modality in required_modalities and v.validation_status == "valid"
                 }
                 _, can_run, _ = compute_case_inference_status(
                     volumes,
                     manifest_path=_manifest_path(self.settings),
                 )
-                if set(required) != {"flair", "t1ce"} or not can_run:
+                if set(required) != set(required_modalities) or not can_run:
                     job.state = "failed"
                     job.error_code = "input_changed"
-                    job.finished_at = now
-                    self.db.flush()
-                    continue
-
-                model = self.db.get(ModelVersion, job.model_version_id)
-                if model is None or not model.verified:
-                    job.state = "failed"
-                    job.error_code = "model_unavailable"
                     job.finished_at = now
                     self.db.flush()
                     continue
@@ -613,13 +636,13 @@ class InferenceJobService:
                         WorkerInputFile(
                             volume_id=required[m].id,
                             file_id=required[m].file_id,
-                            modality=m,
+                            modality=m,  # type: ignore[arg-type]
                             sha256=required[m].sha256,
                             extension="nii.gz"
                             if file_rows[required[m].file_id].media_type == "application/gzip"
                             else "nii",
                         )
-                        for m in ("flair", "t1ce")
+                        for m in required_modalities
                     ],
                 )
                 self.db.commit()
@@ -775,6 +798,12 @@ class InferenceJobService:
             worker_id=worker_id,
             lock=False,
         )
+        model = self.db.get(ModelVersion, job.model_version_id)
+        allowed_modalities = (
+            extract_required_modalities(model.manifest_json)
+            if model is not None
+            else SUPPORTED_MODALITIES
+        )
         file_row = self.db.scalar(
             select(StoredFile)
             .join(Volume, Volume.file_id == StoredFile.id)
@@ -785,7 +814,7 @@ class InferenceJobService:
                 Volume.case_id == job.case_id,
                 Volume.deleted_at.is_(None),
                 Volume.validation_status == "valid",
-                Volume.modality.in_(("flair", "t1ce")),
+                Volume.modality.in_(allowed_modalities),
             )
         )
         if file_row is None:
@@ -1436,9 +1465,11 @@ class InferenceJobService:
                 code="not_accepting_jobs",
                 message="Hệ thống đang tạm dừng nhận tác vụ AI mới.",
             )
+        manifest_path = _manifest_path(self.settings)
+        required_modalities = set(resolve_manifest_required_modalities(manifest_path))
         volumes = self.volumes.list_active_for_case(case.id)
         _, can_run, _ = compute_case_inference_status(
-            volumes, manifest_path=_manifest_path(self.settings)
+            volumes, manifest_path=manifest_path
         )
         if (
             not can_run
@@ -1447,7 +1478,7 @@ class InferenceJobService:
             or any(
                 v.validation_status != "valid"
                 for v in volumes
-                if v.modality in {"flair", "t1ce"}
+                if v.modality in required_modalities
             )
         ):
             raise AppError(

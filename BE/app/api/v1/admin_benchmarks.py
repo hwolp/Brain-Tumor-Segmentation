@@ -70,6 +70,8 @@ async def create_benchmark(
     flair: Annotated[UploadFile, File()],
     t1ce: Annotated[UploadFile, File()],
     gt_mask: Annotated[UploadFile, File()],
+    t1: Annotated[UploadFile | None, File()] = None,
+    t2: Annotated[UploadFile | None, File()] = None,
     notes: Annotated[str | None, Form(max_length=2000)] = None,
 ) -> AdminBenchmarkDetailOut:
     return await AdminBenchmarkService(db, storage, settings).create_benchmark(
@@ -79,6 +81,8 @@ async def create_benchmark(
         notes=notes,
         flair_upload=flair,
         t1ce_upload=t1ce,
+        t1_upload=t1,
+        t2_upload=t2,
         gt_mask_upload=gt_mask,
         request_id=request_id,
         ip_address=client_ip,

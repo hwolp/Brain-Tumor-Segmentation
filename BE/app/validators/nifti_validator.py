@@ -15,6 +15,7 @@ import zlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -53,6 +54,8 @@ _NIFTI_HEADER_ERRORS = (
     struct.error,
 )
 _DEFAULT_MANIFEST_PATH = Path(__file__).resolve().parents[2] / "worker" / "manifest.json"
+SUPPORTED_MODALITIES: tuple[str, ...] = ("flair", "t1ce", "t1", "t2")
+LEGACY_REQUIRED_MODALITIES: tuple[str, ...] = ("flair", "t1ce")
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +148,45 @@ def _load_manifest_profile(manifest_path_str: str) -> tuple[list[int], list[floa
         return shape, spacing, tol, slice_axis
     except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
         return [240, 240, 155], [1.0, 1.0, 1.0], 1e-4, 2
+
+
+def extract_required_modalities(manifest: dict[str, Any] | None) -> tuple[str, ...]:
+    """Return canonical required MRI modalities declared by a manifest (2-MRI V1 or 4-MRI V2)."""
+    if manifest is None:
+        return SUPPORTED_MODALITIES
+    if isinstance(manifest, dict):
+        raw = manifest.get("required_modalities")
+        if isinstance(raw, (list, tuple)) and len(raw) > 0:
+            normalized: list[str] = []
+            for item in raw:
+                mod = str(item).strip().lower()
+                if mod in SUPPORTED_MODALITIES and mod not in normalized:
+                    normalized.append(mod)
+            if normalized:
+                return tuple(normalized)
+        arch = manifest.get("architecture")
+        if isinstance(arch, dict) and (
+            arch.get("class_name") == "DualBranchTDAFiLMUNet"
+            or arch.get("mri_channels") == 4
+            or arch.get("in_channels") == 8
+        ):
+            return SUPPORTED_MODALITIES
+        return LEGACY_REQUIRED_MODALITIES
+    return SUPPORTED_MODALITIES
+
+
+def resolve_manifest_required_modalities(manifest_path: Path | None = None) -> tuple[str, ...]:
+    """Read required MRI modalities from manifest JSON on disk (falling back to 4-MRI V2)."""
+    path = manifest_path if manifest_path is not None else _DEFAULT_MANIFEST_PATH
+    if not path.is_file():
+        return SUPPORTED_MODALITIES
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return extract_required_modalities(data)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        pass
+    return SUPPORTED_MODALITIES
 
 
 def check_model_profile(

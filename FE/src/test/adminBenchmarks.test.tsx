@@ -157,4 +157,43 @@ describe('AdminBenchmarksPage & Route Guard', () => {
       ).toBeInTheDocument();
     });
   });
+
+  it('supports uploading 4 MRI sequences (FLAIR, T1ce, T1, T2) + gt_mask and shows T1/T2 comparison buttons', async () => {
+    const user = userEvent.setup();
+    renderBenchmarks();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('option', { name: /worker-local-01/i }),
+      ).toBeInTheDocument();
+    });
+
+    const titleInput = screen.getByLabelText(/Tên bài kiểm định/i);
+    const submitBtn = screen.getByRole('button', { name: /Chạy kiểm định AI/i });
+    const flairInput = screen.getByLabelText(/Xung FLAIR/i) as HTMLInputElement;
+    const t1ceInput = screen.getByLabelText(/Xung T1ce/i) as HTMLInputElement;
+    const t1Input = screen.getByLabelText(/Xung T1 \(/i) as HTMLInputElement;
+    const t2Input = screen.getByLabelText(/Xung T2 \(/i) as HTMLInputElement;
+    const gtInput = screen.getByLabelText(/Nhãn chuẩn bác sĩ/i) as HTMLInputElement;
+
+    await user.type(titleInput, 'BraTS_002 V2 4-MRI');
+    await user.upload(flairInput, new File(['f'], 'flair.nii.gz'));
+    await user.upload(t1ceInput, new File(['c'], 't1ce.nii.gz'));
+    await user.upload(gtInput, new File(['g'], 'seg.nii.gz'));
+    // V2 requires T1 & T2 before submit is enabled
+    expect(submitBtn).toBeDisabled();
+
+    await user.upload(t1Input, new File(['1'], 't1.nii.gz'));
+    expect(submitBtn).toBeDisabled();
+
+    await user.upload(t2Input, new File(['2'], 't2.nii.gz'));
+    await waitFor(() => {
+      expect(submitBtn).toBeEnabled();
+    });
+
+    await user.click(submitBtn);
+    expect(
+      await screen.findByRole('heading', { name: 'BraTS_002 V2 4-MRI' }),
+    ).toBeInTheDocument();
+  });
 });

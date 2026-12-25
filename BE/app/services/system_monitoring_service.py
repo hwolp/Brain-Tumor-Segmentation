@@ -20,6 +20,7 @@ from app.schemas.jobs import AdminModelOut, AdminOverviewOut, AdminWorkerOut
 from app.services.admin_benchmark_service import list_active_benchmark_ids
 from app.services.inference_job_service import _read_manifest
 from app.services.system_setting_service import SystemSettingService
+from app.validators.nifti_validator import extract_required_modalities
 
 _GIB = 1024**3
 
@@ -84,6 +85,8 @@ class SystemMonitoringService:
         out: list[AdminModelOut] = []
         seen_active_manifest = False
         for row in rows:
+            if row.model_id == "tda-seg-unet" and row.id != active_registry_id:
+                continue
             matches_manifest = (
                 manifest is not None
                 and row.id == active_registry_id
@@ -107,6 +110,7 @@ class SystemMonitoringService:
                     expected_spacing_mm=[float(v) for v in row.expected_spacing_mm_json],
                     is_active=is_active,
                     verified=verified,
+                    required_modalities=list(extract_required_modalities(row.manifest_json)),  # type: ignore[arg-type]
                 )
             )
 
@@ -124,6 +128,7 @@ class SystemMonitoringService:
                     ],
                     is_active=True,
                     verified=True,
+                    required_modalities=list(extract_required_modalities(manifest)),  # type: ignore[arg-type]
                 ),
             )
         return out

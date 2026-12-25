@@ -327,7 +327,7 @@ def test_oblique_volume_blocks_inference_and_job_lifecycle_fixes(
         dtype=np.float64,
     )
     obl_bytes = _nifti_gz_bytes(np.zeros(_BRATS_SHAPE, dtype=np.float32), obl_aff)
-    for mod in ("flair", "t1ce"):
+    for mod in ("flair", "t1ce", "t1", "t2"):
         rv = fix_client.post(
             f"/api/v1/cases/{obl_case_id}/volumes",
             headers=hdrs,
@@ -372,7 +372,7 @@ def test_oblique_volume_blocks_inference_and_job_lifecycle_fixes(
     broken_job_id = str(broken_job.id)
 
     _, ready_case_id = _create_case(fix_client, hdrs, "PAT-READY-Q")
-    for mod in ("flair", "t1ce"):
+    for mod in ("flair", "t1ce", "t1", "t2"):
         assert (
             fix_client.post(
                 f"/api/v1/cases/{ready_case_id}/volumes",

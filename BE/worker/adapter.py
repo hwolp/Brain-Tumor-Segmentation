@@ -14,8 +14,14 @@ import nibabel as nib
 import numpy as np
 import psutil
 import torch
+from torch import nn
 
-from .model import TDASegUNet, load_verified_model
+from .model import (
+    DualBranchTDAFiLMUNet,
+    TDASegUNet,
+    load_verified_model,
+    predict_with_tta,
+)
 from .preprocess import (
     automatic_flair_center,
     crop_centered,
@@ -140,12 +146,52 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise ManifestValidationError(f"Model manifest missing required keys: {missing}")
 
     modalities = list(manifest["required_modalities"])
-    if modalities != ["flair", "t1ce"]:
-        raise ManifestValidationError(f"Unsupported required_modalities={modalities}; expected ['flair', 't1ce']")
-
     arch = manifest["architecture"]
-    if int(arch.get("in_channels", -1)) != 6 or int(arch.get("num_classes", -1)) != 4:
-        raise ManifestValidationError(f"Unsupported architecture channels/classes in manifest: {arch}")
+    arch_class = str(arch.get("class_name", "TDASegUNet")).strip()
+    in_channels = int(arch.get("in_channels", -1))
+    num_classes = int(arch.get("num_classes", -1))
+    if num_classes != 4:
+        raise ManifestValidationError(
+            f"Unsupported architecture channels/classes in manifest: {arch}"
+        )
+
+    tda_cfg = manifest["tda_config"]
+    if arch_class == "TDASegUNet":
+        if modalities != ["flair", "t1ce"]:
+            raise ManifestValidationError(
+                f"Unsupported required_modalities={modalities}; expected ['flair', 't1ce']"
+            )
+        if in_channels != 6:
+            raise ManifestValidationError(
+                f"Unsupported architecture channels/classes in manifest: {arch}"
+            )
+        mri_channels = 2
+        tda_channels = 4
+        topo_dim = 0
+        grid_size = int(tda_cfg.get("grid_size", 32))
+    elif arch_class == "DualBranchTDAFiLMUNet":
+        if modalities != ["flair", "t1ce", "t1", "t2"]:
+            raise ManifestValidationError(
+                f"Unsupported required_modalities={modalities}; "
+                "expected ['flair', 't1ce', 't1', 't2']"
+            )
+        mri_channels = int(arch.get("mri_channels", 4))
+        tda_channels = int(arch.get("tda_channels", 4))
+        topo_dim = int(arch.get("topo_dim", 64))
+        grid_size = int(arch.get("grid_size", tda_cfg.get("grid_size", 32)))
+        if in_channels != 8 or mri_channels != 4 or tda_channels != 4:
+            raise ManifestValidationError(
+                f"Unsupported architecture channels/classes in manifest: {arch}"
+            )
+    else:
+        raise ManifestValidationError(f"Unsupported architecture.class_name={arch_class!r}")
+
+    inference_cfg = manifest.get("inference_config")
+    use_tta = (
+        bool(inference_cfg.get("use_tta", False))
+        if isinstance(inference_cfg, Mapping) and arch_class == "DualBranchTDAFiLMUNet"
+        else False
+    )
 
     profile = manifest["input_profile"]
     shape = tuple(int(x) for x in profile["shape"])
@@ -181,14 +227,23 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     return {
+        "architecture": arch_class,
+        "required_modalities": tuple(modalities),
         "shape": shape,
         "spacing_mm": np.asarray(spacing_mm, dtype=np.float64),
         "slice_axis": slice_axis,
         "geometry_tolerance_mm": geometry_tol,
-        "lut": np.asarray([parsed_lut[idx] for idx in range(int(arch["num_classes"]))], dtype=np.uint8),
+        "lut": np.asarray(
+            [parsed_lut[idx] for idx in range(int(arch["num_classes"]))], dtype=np.uint8
+        ),
         "base": int(arch.get("base_channels", arch.get("base", 16))),
         "in_channels": int(arch["in_channels"]),
         "num_classes": int(arch["num_classes"]),
+        "mri_channels": mri_channels,
+        "tda_channels": tda_channels,
+        "topo_dim": topo_dim,
+        "grid_size": grid_size,
+        "use_tta": use_tta,
     }
 
 
@@ -226,11 +281,13 @@ def load_model_from_manifest(
     model_manifest: Mapping[str, Any] | str | Path,
     device: str = "cpu",
     checkpoint_path: str | Path | None = None,
-) -> TDASegUNet:
-    """Validate manifest, resolve checkpoint, verify SHA-256, and load TDASegUNet."""
+) -> nn.Module:
+    """Validate manifest, resolve checkpoint, verify SHA-256, and load the verified model."""
     manifest, manifest_dir = load_manifest(model_manifest)
     parsed = _validate_manifest(manifest)
-    resolved_ckpt = resolve_checkpoint_path(manifest, checkpoint_path=checkpoint_path, manifest_dir=manifest_dir)
+    resolved_ckpt = resolve_checkpoint_path(
+        manifest, checkpoint_path=checkpoint_path, manifest_dir=manifest_dir
+    )
     return load_verified_model(
         checkpoint_path=resolved_ckpt,
         expected_sha256=str(manifest["checkpoint_sha256"]),
@@ -238,6 +295,11 @@ def load_model_from_manifest(
         in_channels=parsed["in_channels"],
         num_classes=parsed["num_classes"],
         base=parsed["base"],
+        architecture=parsed["architecture"],
+        mri_channels=parsed["mri_channels"],
+        tda_channels=parsed["tda_channels"],
+        topo_dim=parsed["topo_dim"],
+        grid_size=parsed["grid_size"],
     )
 
 
@@ -391,15 +453,26 @@ def _load_and_validate_nifti(
     )
 
 
-def _validate_modality_alignment(flair: _LoadedVolume, t1ce: _LoadedVolume) -> None:
-    if flair.shape != t1ce.shape:
-        raise InputGeometryError(f"Shape mismatch: FLAIR {flair.shape} vs T1ce {t1ce.shape}")
-    if not np.allclose(flair.spacing_mm, t1ce.spacing_mm, rtol=0.0, atol=1e-4):
+def _validate_modality_alignment(
+    flair: _LoadedVolume,
+    other: _LoadedVolume,
+    *,
+    other_label: str = "T1ce",
+) -> None:
+    if flair.shape != other.shape:
         raise InputGeometryError(
-            f"Spacing mismatch (mm): FLAIR {flair.spacing_mm.tolist()} vs T1ce {t1ce.spacing_mm.tolist()}"
+            f"Shape mismatch: FLAIR {flair.shape} vs {other_label} {other.shape}"
         )
-    if not np.allclose(flair.affine_mm, t1ce.affine_mm, rtol=0.0, atol=1e-4):
-        raise InputGeometryError("Affine mismatch beyond tolerance (rtol=0, atol=1e-4 mm) between FLAIR and T1ce")
+    if not np.allclose(flair.spacing_mm, other.spacing_mm, rtol=0.0, atol=1e-4):
+        raise InputGeometryError(
+            f"Spacing mismatch (mm): FLAIR {flair.spacing_mm.tolist()} "
+            f"vs {other_label} {other.spacing_mm.tolist()}"
+        )
+    if not np.allclose(flair.affine_mm, other.affine_mm, rtol=0.0, atol=1e-4):
+        raise InputGeometryError(
+            f"Affine mismatch beyond tolerance (rtol=0, atol=1e-4 mm) "
+            f"between FLAIR and {other_label}"
+        )
 
 
 def _validate_slice_indices(slice_indices: Sequence[int] | None, depth: int) -> list[int]:
@@ -485,10 +558,13 @@ def run_case(
     slice_indices: Sequence[int] | None = None,
     checkpoint_path: str | Path | None = None,
     *,
-    preloaded_model: TDASegUNet | None = None,
+    preloaded_model: nn.Module | None = None,
     batch_size: int = 16,
+    t1_path: str | Path | None = None,
+    t2_path: str | Path | None = None,
+    extra_modality_paths: Mapping[str, str | Path] | None = None,
 ) -> AdapterResult:
-    """Run verified TDA-SegUNet 2D inference over a BraTS FLAIR + T1ce pair and export mask + provenance."""
+    """Run verified 2D/TDA inference over required MRI modalities and export mask + provenance."""
     if batch_size <= 0:
         raise ValueError("batch_size must be a positive integer")
 
@@ -524,18 +600,44 @@ def run_case(
             in_channels=parsed["in_channels"],
             num_classes=parsed["num_classes"],
             base=parsed["base"],
+            architecture=parsed["architecture"],
+            mri_channels=parsed["mri_channels"],
+            tda_channels=parsed["tda_channels"],
+            topo_dim=parsed["topo_dim"],
+            grid_size=parsed["grid_size"],
         )
     else:
         from .model import CheckpointVerificationError, _resolve_device
 
-        if not isinstance(preloaded_model, TDASegUNet):
-            raise CheckpointVerificationError("preloaded_model must be a verified TDASegUNet instance")
-        if (
-            preloaded_model.in_channels != parsed["in_channels"]
-            or preloaded_model.num_classes != parsed["num_classes"]
-            or preloaded_model.base != parsed["base"]
-        ):
-            raise CheckpointVerificationError("preloaded_model architecture does not match manifest")
+        if parsed["architecture"] == "TDASegUNet":
+            if not isinstance(preloaded_model, TDASegUNet):
+                raise CheckpointVerificationError(
+                    "preloaded_model must be a verified TDASegUNet instance"
+                )
+            if (
+                preloaded_model.in_channels != parsed["in_channels"]
+                or preloaded_model.num_classes != parsed["num_classes"]
+                or preloaded_model.base != parsed["base"]
+            ):
+                raise CheckpointVerificationError(
+                    "preloaded_model architecture does not match manifest"
+                )
+        elif parsed["architecture"] == "DualBranchTDAFiLMUNet":
+            if not isinstance(preloaded_model, DualBranchTDAFiLMUNet):
+                raise CheckpointVerificationError(
+                    "preloaded_model must be a verified DualBranchTDAFiLMUNet instance"
+                )
+            if (
+                preloaded_model.in_channels != parsed["in_channels"]
+                or preloaded_model.mri_channels != parsed["mri_channels"]
+                or preloaded_model.tda_channels != parsed["tda_channels"]
+                or preloaded_model.num_classes != parsed["num_classes"]
+                or preloaded_model.topo_dim != parsed["topo_dim"]
+                or preloaded_model.grid_size != parsed["grid_size"]
+            ):
+                raise CheckpointVerificationError(
+                    "preloaded_model architecture does not match manifest"
+                )
         expected_ckpt_sha = str(manifest["checkpoint_sha256"]).strip().lower()
         preloaded_ckpt_sha = getattr(preloaded_model, "checkpoint_sha256", None)
         if not isinstance(preloaded_ckpt_sha, str) or not hmac.compare_digest(
@@ -548,13 +650,33 @@ def run_case(
         model = preloaded_model.to(resolved_dev)
         model.eval()
 
-    flair_vol = _load_and_validate_nifti(
-        Path(flair_path), "flair", expected_shape, expected_spacing_mm, geometry_tol
-    )
-    t1ce_vol = _load_and_validate_nifti(
-        Path(t1ce_path), "t1ce", expected_shape, expected_spacing_mm, geometry_tol
-    )
-    _validate_modality_alignment(flair_vol, t1ce_vol)
+    required_modalities: tuple[str, ...] = parsed["required_modalities"]
+    modality_paths: dict[str, Path] = {
+        "flair": Path(flair_path),
+        "t1ce": Path(t1ce_path),
+    }
+    if extra_modality_paths:
+        for mod_key, mod_path in extra_modality_paths.items():
+            if mod_path is not None:
+                modality_paths[str(mod_key)] = Path(mod_path)
+    if t1_path is not None:
+        modality_paths["t1"] = Path(t1_path)
+    if t2_path is not None:
+        modality_paths["t2"] = Path(t2_path)
+
+    loaded_volumes: dict[str, _LoadedVolume] = {}
+    for mod in required_modalities:
+        mod_path = modality_paths.get(mod)
+        if mod_path is None:
+            raise InputGeometryError(f"Missing required modality input path: {mod}")
+        loaded_volumes[mod] = _load_and_validate_nifti(
+            mod_path, mod, expected_shape, expected_spacing_mm, geometry_tol
+        )
+
+    flair_vol = loaded_volumes["flair"]
+    for mod in required_modalities:
+        if mod != "flair":
+            _validate_modality_alignment(flair_vol, loaded_volumes[mod], other_label=mod.upper())
     load_ms = (time.perf_counter() - t_load_start) * 1000.0
     ram_tracker.update()
 
@@ -579,43 +701,52 @@ def run_case(
 
     notify("preprocessing", 0, total_slices)
     t_prep_start = time.perf_counter()
-    flair_norm = zscore_volume(flair_vol.data, nonzero_eps=nonzero_eps)
-    t1ce_norm = zscore_volume(t1ce_vol.data, nonzero_eps=nonzero_eps)
+    norm_volumes: dict[str, np.ndarray] = {
+        mod: zscore_volume(loaded_volumes[mod].data, nonzero_eps=nonzero_eps)
+        for mod in required_modalities
+    }
 
     empty_flags: list[bool] = [
         bool(
-            np.all(np.abs(flair_vol.data[:, :, z]) <= nonzero_eps)
-            and np.all(np.abs(t1ce_vol.data[:, :, z]) <= nonzero_eps)
+            all(
+                np.all(np.abs(loaded_volumes[mod].data[:, :, z]) <= nonzero_eps)
+                for mod in required_modalities
+            )
         )
         for z in range(depth)
     ]
 
     cropped_entries: list[
-        tuple[int, np.ndarray, np.ndarray, tuple[int, int], tuple[float, float]]
+        tuple[int, dict[str, np.ndarray], tuple[int, int], tuple[float, float]]
     ] = []
     for z in selected_indices:
-        flair_slice = flair_norm[:, :, z]
-        t1ce_slice = t1ce_norm[:, :, z]
+        flair_slice = norm_volumes["flair"][:, :, z]
         center_x, center_y = automatic_flair_center(
             flair_slice, min_component_size=min_component_size
         )
+        patches: dict[str, np.ndarray] = {}
         flair_patch, (x0, y0) = crop_centered(
             flair_slice, (center_x, center_y), patch_size=patch_size
         )
-        t1ce_patch, _ = crop_centered(
-            t1ce_slice, (center_x, center_y), patch_size=patch_size
-        )
-        cropped_entries.append((z, flair_patch, t1ce_patch, (x0, y0), (center_x, center_y)))
+        patches["flair"] = flair_patch
+        for mod in required_modalities:
+            if mod != "flair":
+                patches[mod], _ = crop_centered(
+                    norm_volumes[mod][:, :, z],
+                    (center_x, center_y),
+                    patch_size=patch_size,
+                )
+        cropped_entries.append((z, patches, (x0, y0), (center_x, center_y)))
 
     preprocess_ms = (time.perf_counter() - t_prep_start) * 1000.0
     ram_tracker.update()
 
     t_tda_start = time.perf_counter()
-    inputs_6ch: list[np.ndarray] = []
-    for idx_pos, (_, flair_patch, t1ce_patch, _, _) in enumerate(cropped_entries, start=1):
+    inputs_nch: list[np.ndarray] = []
+    for idx_pos, (_, patches, _, _) in enumerate(cropped_entries, start=1):
         tda_channels = make_tda_channels(
-            flair_patch=flair_patch,
-            t1ce_patch=t1ce_patch,
+            flair_patch=patches["flair"],
+            t1ce_patch=patches["t1ce"],
             output_size=tda_output_size,
             grid_size=tda_grid_size,
             tda_input_size=tda_input_size,
@@ -624,11 +755,12 @@ def run_case(
             birth_range=birth_range,
             persistence_range=persistence_range,
         )
-        sample_6ch = np.concatenate(
-            [flair_patch[None, ...], t1ce_patch[None, ...], tda_channels],
+        mri_stack = [patches[mod][None, ...] for mod in required_modalities]
+        sample_nch = np.concatenate(
+            [*mri_stack, tda_channels],
             axis=0,
         ).astype(np.float32, copy=False)
-        inputs_6ch.append(sample_6ch)
+        inputs_nch.append(sample_nch)
         if idx_pos == total_slices or idx_pos % 10 == 0:
             notify("preprocessing", idx_pos, total_slices)
     tda_ms = (time.perf_counter() - t_tda_start) * 1000.0
@@ -639,17 +771,23 @@ def run_case(
     t_infer_start = time.perf_counter()
     model_device = next(model.parameters()).device
     lut: np.ndarray = parsed["lut"]
+    use_tta: bool = parsed["use_tta"]
+    mri_channels: int = parsed["mri_channels"]
     predicted_patches: list[tuple[int, np.ndarray, tuple[int, int]]] = []
 
     with torch.inference_mode():
         for start in range(0, total_slices, batch_size):
             end = min(start + batch_size, total_slices)
-            batch_np = np.stack(inputs_6ch[start:end], axis=0)
+            batch_np = np.stack(inputs_nch[start:end], axis=0)
             batch_tensor = torch.from_numpy(np.ascontiguousarray(batch_np)).to(model_device)
-            logits = model(batch_tensor)
-            preds_contig = logits.argmax(dim=1).cpu().numpy()
+            if use_tta and parsed["architecture"] == "DualBranchTDAFiLMUNet":
+                probs = predict_with_tta(model, batch_tensor, mri_channels=mri_channels)
+                preds_contig = probs.argmax(dim=1).cpu().numpy()
+            else:
+                logits = model(batch_tensor)
+                preds_contig = logits.argmax(dim=1).cpu().numpy()
             for offset in range(end - start):
-                entry_z, _, _, top_left, _ = cropped_entries[start + offset]
+                entry_z, _, top_left, _ = cropped_entries[start + offset]
                 raw_patch = lut[preds_contig[offset]]
                 predicted_patches.append((entry_z, raw_patch, top_left))
             notify("inference", end, total_slices)
@@ -668,7 +806,7 @@ def run_case(
     )
 
     crop_by_z: dict[int, tuple[tuple[int, int], tuple[float, float]]] = {
-        z: (top_left, center_xy) for z, _, _, top_left, center_xy in cropped_entries
+        z: (top_left, center_xy) for z, _, top_left, center_xy in cropped_entries
     }
     slice_crops: list[dict[str, Any]] = []
     for z in range(depth):
@@ -758,6 +896,9 @@ def run_case(
     metadata: dict[str, Any] = {
         "model_id": str(manifest["model_id"]),
         "model_version": str(manifest["version"]),
+        "architecture": parsed["architecture"],
+        "required_modalities": list(required_modalities),
+        "use_tta": use_tta,
         "checkpoint_sha256": str(manifest["checkpoint_sha256"]).lower(),
         "pipeline_version": pipeline_version,
         "device": str(model_device),

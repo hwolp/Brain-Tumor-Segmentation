@@ -50,6 +50,7 @@ except ModuleNotFoundError:
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MANIFEST_PATH = REPO_ROOT / "BE" / "worker" / "manifest.json"
 DEFAULT_CHECKPOINT = Path(r"D:\Nam4\Ky1\PBL6\Demo2\outputs\tda_seg_unet_cce_dice\best.pt")
+V2_CHECKPOINT = Path(r"D:\Nam4\Ky1\PBL6\Demo2\outputs\resnet34_film_v2_live\best_tc_et.pt")
 BRATS_CASE_001_DIR = Path(
     r"D:\Nam4\Ky1\PBL6\BraTS2020_TrainingData\MICCAI_BraTS2020_TrainingData\BraTS20_Training_001"
 )
@@ -81,7 +82,22 @@ def _write_nifti(
 
 
 def _make_manifest_with_checkpoint(tmp_path: Path, ckpt_path: Path) -> dict:
+    """Build a verified legacy 2-MRI V1 (TDASegUNet) manifest bound to `ckpt_path`."""
     manifest, _ = load_manifest(MANIFEST_PATH)
+    manifest["model_id"] = "tda-seg-unet"
+    manifest["version"] = "cce-dice-ep136"
+    manifest["display_name"] = "TDA-SegUNet (2-MRI V1 Legacy)"
+    manifest["pipeline_version"] = "tda-seg-unet-2d-v1"
+    manifest["required_modalities"] = ["flair", "t1ce"]
+    manifest["architecture"] = {
+        "class_name": "TDASegUNet",
+        "in_channels": 6,
+        "mri_channels": 2,
+        "tda_channels": 4,
+        "num_classes": 4,
+        "base": 16,
+    }
+    manifest["inference_config"] = {"use_tta": False}
     manifest["default_checkpoint_path"] = str(ckpt_path)
     manifest["checkpoint_sha256"] = compute_sha256(ckpt_path)
     return manifest
@@ -103,25 +119,23 @@ def _save_dummy_checkpoint(path: Path, state_dict: dict | None = None, zero_pred
 
 
 def test_load_verified_model_real_checkpoint() -> None:
-    if not DEFAULT_CHECKPOINT.is_file():
-        pytest.skip(f"Real checkpoint not available at {DEFAULT_CHECKPOINT}")
+    if not V2_CHECKPOINT.is_file():
+        pytest.skip(f"Real V2 checkpoint not available at {V2_CHECKPOINT}")
 
     manifest, _ = load_manifest(MANIFEST_PATH)
     expected_sha = manifest["checkpoint_sha256"]
-    assert compute_sha256(DEFAULT_CHECKPOINT) == expected_sha
+    assert compute_sha256(V2_CHECKPOINT) == expected_sha
 
-    model = load_model_from_manifest(MANIFEST_PATH, device="cpu", checkpoint_path=DEFAULT_CHECKPOINT)
-    assert isinstance(model, TDASegUNet)
+    model = load_model_from_manifest(MANIFEST_PATH, device="cpu", checkpoint_path=V2_CHECKPOINT)
+    assert type(model).__name__ == "DualBranchTDAFiLMUNet"
     assert not model.training
-    assert sum(p.numel() for p in model.parameters()) == 1_943_060
-
-    for attr in ("i", "d1", "d2", "d3", "d4", "u1", "u2", "u3", "u4", "out"):
-        assert hasattr(model, attr)
+    assert sum(p.numel() for p in model.parameters()) == 22_437_620
+    assert len(model.state_dict()) == 276
 
     with torch.inference_mode():
-        logits = model(torch.zeros((1, 6, 128, 128), dtype=torch.float32))
+        logits = model(torch.zeros((1, 8, 128, 128), dtype=torch.float32))
     assert logits.shape == (1, 4, 128, 128)
-    assert torch.all(logits.argmax(dim=1) == 0)
+    assert torch.all(torch.isfinite(logits))
 
 
 def test_load_verified_model_rejects_bad_sha256(tmp_path: Path) -> None:
@@ -201,10 +215,11 @@ def test_qa_ai_01_inference_without_seg_t1_t2(tmp_path: Path) -> None:
 
     events: list[tuple[str, int, int]] = []
     out_dir = tmp_path / "out"
+    v1_manifest = _make_manifest_with_checkpoint(tmp_path, DEFAULT_CHECKPOINT)
     result = run_case(
         flair_path=iso_flair,
         t1ce_path=iso_t1ce,
-        model_manifest=MANIFEST_PATH,
+        model_manifest=v1_manifest,
         output_dir=out_dir,
         progress_callback=lambda stage, done, total: events.append((stage, done, total)),
         device="cpu",
@@ -272,11 +287,10 @@ def test_qa_ai_02_crop_clamping_all_four_edges_and_restore() -> None:
 
 def test_qa_ai_02_empty_slice_tda_and_corner_hotspot_adapter(tmp_path: Path) -> None:
     if DEFAULT_CHECKPOINT.is_file():
-        manifest, _ = load_manifest(MANIFEST_PATH)
         ckpt = DEFAULT_CHECKPOINT
     else:
         ckpt = _save_dummy_checkpoint(tmp_path / "dummy.pt", zero_predict_empty=True)
-        manifest = _make_manifest_with_checkpoint(tmp_path, ckpt)
+    manifest = _make_manifest_with_checkpoint(tmp_path, ckpt)
 
     # Verify TDA on an all-zero patch produces clean zeros without NaN/Inf.
     zero_tda = make_tda_channels(np.zeros((128, 128), dtype=np.float32), np.zeros((128, 128), dtype=np.float32))
@@ -359,10 +373,11 @@ def test_qa_ai_03_labels_dtype_nifti_roundtrip_and_coverage(tmp_path: Path) -> N
     shutil.copy2(src_t1ce, iso_t1ce)
 
     out_dir = tmp_path / "out"
+    v1_manifest = _make_manifest_with_checkpoint(tmp_path, DEFAULT_CHECKPOINT)
     result = run_case(
         flair_path=iso_flair,
         t1ce_path=iso_t1ce,
-        model_manifest=MANIFEST_PATH,
+        model_manifest=v1_manifest,
         output_dir=out_dir,
         device="cpu",
         slice_indices=[68, 70, 72, 75, 80],
@@ -501,11 +516,9 @@ def test_run_case_with_preloaded_model_skips_checkpoint_resolution(
     expected_sha = compute_sha256(seed_ckpt)
     preloaded_model = load_verified_model(seed_ckpt, expected_sha256=expected_sha, device="cpu")
     assert preloaded_model.checkpoint_sha256 == expected_sha
+    manifest = _make_manifest_with_checkpoint(tmp_path, seed_ckpt)
     seed_ckpt.unlink()
-
-    manifest, _ = load_manifest(MANIFEST_PATH)
     manifest["default_checkpoint_path"] = str(tmp_path / "nonexistent_checkpoint.pt")
-    manifest["checkpoint_sha256"] = expected_sha
     monkeypatch.delenv("MODEL_CHECKPOINT_PATH", raising=False)
 
     affine = np.eye(4, dtype=np.float64)

@@ -213,6 +213,7 @@ export interface AdminModelDto {
   expected_spacing_mm: [number, number, number];
   is_active: boolean;
   verified: boolean;
+  required_modalities?: VolumeModality[];
 }
 
 export interface AdminSettingsDto {
@@ -235,7 +236,7 @@ export interface AuditEventDto {
   request_id: string;
 }
 
-export type BenchmarkArtifactKind = 'flair' | 't1ce' | 'gt_mask' | 'pred_mask';
+export type BenchmarkArtifactKind = 'flair' | 't1ce' | 't1' | 't2' | 'gt_mask' | 'pred_mask';
 
 export interface BenchmarkRegionMetricsDto {
   dice: number;
@@ -307,6 +308,8 @@ export interface AdminBenchmarkDetailDto extends AdminBenchmarkSummaryDto {
   metrics: BenchmarkMetricsDto | null;
   coverage: Record<string, unknown> | null;
   has_pred_mask: boolean;
+  has_t1?: boolean;
+  has_t2?: boolean;
   created_by_username: string;
 }
 

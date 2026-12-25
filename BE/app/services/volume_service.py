@@ -124,13 +124,12 @@ def resolve_effective_quotas(
 
 
 def _select_reference_volume_id(active_volumes: list[Volume]) -> uuid.UUID | None:
-    flair = next((v for v in active_volumes if v.modality == "flair"), None)
-    if flair is not None:
-        return flair.id
-    t1ce = next((v for v in active_volumes if v.modality == "t1ce"), None)
-    if t1ce is not None:
-        return t1ce.id
-    return None
+    by_modality = {v.modality: v for v in active_volumes}
+    for modality in ("flair", "t1ce", "t1", "t2"):
+        vol = by_modality.get(modality)
+        if vol is not None:
+            return vol.id
+    return active_volumes[0].id if active_volumes else None
 
 
 def _sanitize_upload_filename(raw_name: str | None) -> str:
