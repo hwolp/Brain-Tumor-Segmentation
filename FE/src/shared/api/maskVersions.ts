@@ -9,6 +9,13 @@ import {
 } from './client';
 import { ApiClientError, isAbortError, parseErrorEnvelope } from './errors';
 import {
+  BINARY_DOWNLOAD_MAX_RETRIES,
+  BINARY_DOWNLOAD_TIMEOUT_MS,
+  computeRetryDelayMs,
+  isRetryableHttpStatus,
+  sleepWithAbort,
+} from './networkConfig';
+import {
   deleteFixtureMaskVersion,
   getFixtureMaskFileBuffer,
   getFixtureMaskVersionMetadata,
@@ -38,15 +45,22 @@ export interface SaveManualMaskParams {
 
 export async function fetchProtectedBinary(
   path: string,
-  options: { signal?: AbortSignal },
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxRetries?: number;
+  } = {},
 ): Promise<{ response: Response; requestEpoch: number }> {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const url = normalizedPath.startsWith(API_BASE_URL)
     ? normalizedPath
     : `${API_BASE_URL}${normalizedPath}`;
+  const timeoutMs = options.timeoutMs ?? BINARY_DOWNLOAD_TIMEOUT_MS;
+  const maxRetries = Math.max(0, options.maxRetries ?? BINARY_DOWNLOAD_MAX_RETRIES);
 
   const attempt = async (
-    retried: boolean,
+    retriedAuth: boolean,
+    retryIndex: number,
     overrideToken?: string | null,
   ): Promise<{ response: Response; requestEpoch: number }> => {
     const requestEpoch = getSessionEpoch();
@@ -57,23 +71,75 @@ export async function fetchProtectedBinary(
       headers.set('Authorization', `Bearer ${token}`);
     }
 
+    const controller = new AbortController();
+    let timedOut = false;
+    const onCallerAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+    if (options.signal?.aborted) {
+      options.signal.removeEventListener('abort', onCallerAbort);
+      throw new DOMException('Yêu cầu tải tệp đã bị hủy.', 'AbortError');
+    }
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : null;
+
     let response: Response;
     try {
       response = await fetch(url, {
         method: 'GET',
         headers,
-        signal: options.signal,
+        signal: controller.signal,
         credentials: 'include',
       });
     } catch (error) {
+      if (timer !== null) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onCallerAbort);
+
+      if (timedOut) {
+        const timeoutErr = new ApiClientError({
+          status: 0,
+          code: 'request_timeout',
+          isNetworkError: true,
+        });
+        if (retryIndex < maxRetries && !options.signal?.aborted) {
+          await sleepWithAbort(computeRetryDelayMs(retryIndex), options.signal);
+          if (requestEpoch !== getSessionEpoch()) {
+            throw new DOMException(
+              'Phiên làm việc đã thay đổi trong lúc tải tệp.',
+              'AbortError',
+            );
+          }
+          return attempt(retriedAuth, retryIndex + 1, overrideToken);
+        }
+        throw timeoutErr;
+      }
+
       if (isAbortError(error)) {
         throw error;
       }
-      throw new ApiClientError({
+      const netErr = new ApiClientError({
         status: 0,
         code: 'network_error',
         isNetworkError: true,
       });
+      if (retryIndex < maxRetries && !options.signal?.aborted) {
+        await sleepWithAbort(computeRetryDelayMs(retryIndex), options.signal);
+        if (requestEpoch !== getSessionEpoch()) {
+          throw new DOMException(
+            'Phiên làm việc đã thay đổi trong lúc tải tệp.',
+            'AbortError',
+          );
+        }
+        return attempt(retriedAuth, retryIndex + 1, overrideToken);
+      }
+      throw netErr;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onCallerAbort);
     }
 
     if (requestEpoch !== getSessionEpoch()) {
@@ -113,7 +179,7 @@ export async function fetchProtectedBinary(
 
       if (
         response.status === 401 &&
-        !retried &&
+        !retriedAuth &&
         !isNonRefreshable401Code(apiError.code)
       ) {
         const nextToken = await ensureFreshAccessToken(token);
@@ -124,8 +190,26 @@ export async function fetchProtectedBinary(
           );
         }
         if (nextToken) {
-          return attempt(true, nextToken);
+          return attempt(true, retryIndex, nextToken);
         }
+      }
+
+      if (
+        isRetryableHttpStatus(response.status) &&
+        retryIndex < maxRetries &&
+        !options.signal?.aborted
+      ) {
+        await sleepWithAbort(
+          computeRetryDelayMs(retryIndex, apiError.retryAfterSeconds),
+          options.signal,
+        );
+        if (requestEpoch !== getSessionEpoch()) {
+          throw new DOMException(
+            'Phiên làm việc đã thay đổi trong lúc tải tệp.',
+            'AbortError',
+          );
+        }
+        return attempt(retriedAuth, retryIndex + 1, overrideToken);
       }
 
       throw apiError;
@@ -134,7 +218,7 @@ export async function fetchProtectedBinary(
     return { response, requestEpoch };
   };
 
-  return attempt(false);
+  return attempt(false, 0);
 }
 
 export function assertBinaryRequestCurrent(

@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Iterator
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 
 from app.core.errors import AppError
@@ -30,7 +30,7 @@ from app.schemas.error import ErrorResponse
 from app.schemas.jobs import JobState
 from app.services.admin_benchmark_service import AdminBenchmarkService
 
-_STREAM_CHUNK_SIZE = 65536
+_STREAM_CHUNK_SIZE = 524288
 
 router = APIRouter(
     prefix="/api/v1/admin/benchmarks",
@@ -59,6 +59,7 @@ def _iter_file_chunks(file_obj) -> Iterator[bytes]:
 
 @router.post("", response_model=AdminBenchmarkDetailOut, status_code=status.HTTP_201_CREATED)
 async def create_benchmark(
+    response: Response,
     admin: AdminUserDep,
     db: DbSessionDep,
     storage: StorageDep,
@@ -74,7 +75,8 @@ async def create_benchmark(
     t2: Annotated[UploadFile | None, File()] = None,
     notes: Annotated[str | None, Form(max_length=2000)] = None,
 ) -> AdminBenchmarkDetailOut:
-    return await AdminBenchmarkService(db, storage, settings).create_benchmark(
+    timings: dict[str, float] = {}
+    result = await AdminBenchmarkService(db, storage, settings).create_benchmark(
         admin=admin,
         title=title,
         target_worker_id=target_worker_id,
@@ -86,7 +88,15 @@ async def create_benchmark(
         gt_mask_upload=gt_mask,
         request_id=request_id,
         ip_address=client_ip,
+        timing_out=timings,
     )
+    response.headers["Server-Timing"] = (
+        f"validate;dur={timings.get('validate_parallel', 0.0):.1f}, "
+        f"gt_mask;dur={timings.get('gt_mask', 0.0):.1f}, "
+        f"commit;dur={timings.get('commit', 0.0):.1f}, "
+        f"total;dur={timings.get('total', 0.0):.1f}"
+    )
+    return result
 
 
 @router.get("", response_model=PaginatedResponse[AdminBenchmarkSummaryOut])

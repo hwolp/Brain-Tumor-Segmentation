@@ -4,6 +4,7 @@ import {
   normalizeErrorCode,
   parseErrorEnvelope,
 } from './errors';
+import { DEFAULT_API_TIMEOUT_MS } from './networkConfig';
 
 export const API_BASE_URL = '/api/v1';
 
@@ -163,6 +164,7 @@ export interface ApiRequestOptions extends Omit<RequestInit, 'body'> {
   body?: BodyInit | Record<string, unknown> | unknown[] | null;
   skipAuth?: boolean;
   skipRefreshOn401?: boolean;
+  timeoutMs?: number;
 }
 
 export async function apiRequest<T>(
@@ -174,6 +176,7 @@ export async function apiRequest<T>(
     headers: customHeaders,
     skipAuth = false,
     skipRefreshOn401 = false,
+    timeoutMs = DEFAULT_API_TIMEOUT_MS,
     ...init
   } = options;
 
@@ -225,6 +228,29 @@ export async function apiRequest<T>(
       }
     }
 
+    const callerSignal = init.signal;
+    let requestSignal: AbortSignal | undefined = callerSignal ?? undefined;
+    let timeoutController: AbortController | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+
+    const onCallerAbort = () => {
+      timeoutController?.abort();
+    };
+
+    if (timeoutMs > 0) {
+      timeoutController = new AbortController();
+      if (callerSignal?.aborted) {
+        throw new DOMException('Yêu cầu đã được hủy.', 'AbortError');
+      }
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      requestSignal = timeoutController.signal;
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        timeoutController?.abort();
+      }, timeoutMs);
+    }
+
     let response: Response;
     try {
       response = await fetch(url, {
@@ -233,8 +259,16 @@ export async function apiRequest<T>(
         headers,
         body: serializedBody,
         credentials: init.credentials ?? 'include',
+        signal: requestSignal,
       });
     } catch (error) {
+      if (timedOut) {
+        throw new ApiClientError({
+          status: 0,
+          code: 'request_timeout',
+          isNetworkError: true,
+        });
+      }
       if (isAbortError(error)) {
         throw error;
       }
@@ -243,6 +277,11 @@ export async function apiRequest<T>(
         code: 'network_error',
         isNetworkError: true,
       });
+    } finally {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+      }
+      callerSignal?.removeEventListener('abort', onCallerAbort);
     }
 
     // Bảo vệ chống response muộn từ request thuộc phiên cũ khôi phục dữ liệu sau logout / đổi tài khoản

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
 import struct
 import tempfile
+import time
 import uuid
 import zlib
 from dataclasses import dataclass
@@ -26,7 +28,7 @@ from app.core.storage import LocalStorageAdapter, StagedFile
 
 DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
-_CHUNK_SIZE = 65536
+_CHUNK_SIZE = 1024 * 1024
 _SPATIAL_UNIT_SCALE_TO_MM: dict[str, float] = {
     "mm": 1.0,
     "meter": 1000.0,
@@ -80,6 +82,8 @@ class ValidatedNiftiUpload:
     datatype: str
     size_bytes: int
     sha256: str
+    stage_ms: float = 0.0
+    validate_ms: float = 0.0
 
 
 def is_axis_aligned_affine(
@@ -321,6 +325,11 @@ def _detect_nifti_extension(filename: str | None) -> tuple[bool, str]:
     )
 
 
+def _flush_and_fsync(handle: Any) -> None:
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
 async def _stream_upload_to_staging(
     *,
     upload: UploadFile,
@@ -333,27 +342,28 @@ async def _stream_upload_to_staging(
 
     digest = hashlib.sha256()
     total_bytes = 0
+    handle = await asyncio.to_thread(open, staged_path, "wb")
     try:
-        with open(staged_path, "wb") as handle:
-            while True:
-                chunk = await upload.read(_CHUNK_SIZE)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_upload_bytes:
-                    raise AppError(
-                        status_code=413,
-                        code="payload_too_large",
-                        message="Dung lượng tệp tải lên vượt quá giới hạn cho phép.",
-                    )
-                handle.write(chunk)
-                digest.update(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
-        storage._chmod_file(staged_path)
+        while True:
+            chunk = await upload.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_upload_bytes:
+                raise AppError(
+                    status_code=413,
+                    code="payload_too_large",
+                    message="Dung lượng tệp tải lên vượt quá giới hạn cho phép.",
+                )
+            await asyncio.to_thread(handle.write, chunk)
+            digest.update(chunk)
+        await asyncio.to_thread(_flush_and_fsync, handle)
     except Exception:
+        await asyncio.to_thread(handle.close)
         staged_path.unlink(missing_ok=True)
         raise
+    else:
+        await asyncio.to_thread(handle.close)
 
     if total_bytes == 0:
         staged_path.unlink(missing_ok=True)
@@ -363,6 +373,7 @@ async def _stream_upload_to_staging(
             message="Tệp NIfTI rỗng.",
         )
 
+    storage._chmod_file(staged_path)
     return (
         StagedFile(
             staging_key=validated_key,
@@ -462,139 +473,275 @@ def _probe_single_file_nifti_class(nii_path: Path) -> type[nib.Nifti1Image | nib
     )
 
 
-def _inspect_nifti_file(
-    nii_path: Path,
-    *,
-    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
-) -> tuple[list[int], list[float], list[list[float]], str, str]:
-    image_cls = _probe_single_file_nifti_class(nii_path)
-
-    with open(nii_path, "rb") as fh_obj:
-        fh = nib.FileHolder(fileobj=fh_obj)
-        file_map = {"header": fh, "image": fh}
-        try:
-            img = image_cls.from_file_map(file_map, mmap=False)
-        except _NIFTI_HEADER_ERRORS as exc:
+def _probe_nifti_header_class(
+    head: bytes,
+) -> tuple[type[nib.Nifti1Header | nib.Nifti2Header], int]:
+    if len(head) < 4:
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Tệp NIfTI quá ngắn, không có header hợp lệ.",
+        )
+    size_le = struct.unpack("<i", head[:4])[0]
+    size_be = struct.unpack(">i", head[:4])[0]
+    if 348 in (size_le, size_be):
+        if len(head) < 348 or head[344:348] != b"n+1\x00":
             raise AppError(
                 status_code=422,
                 code="invalid_nifti",
-                message="Không thể đọc header NIfTI hợp lệ.",
-            ) from exc
+                message="Tệp NIfTI-1 không đúng chữ ký single-file (n+1\\x00).",
+            )
+        return nib.Nifti1Header, 348
+    if 540 in (size_le, size_be):
+        if len(head) < 540 or head[4:12] != b"n+2\x00\r\n\x1a\n":
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Tệp NIfTI-2 không đúng chữ ký single-file (n+2).",
+            )
+        return nib.Nifti2Header, 540
+    raise AppError(
+        status_code=422,
+        code="invalid_nifti",
+        message="Header NIfTI không đúng kích thước chuẩn (348 hoặc 540 bytes).",
+    )
 
-        try:
-            try:
-                shape = [int(dim) for dim in img.shape]
-                if len(shape) != 3 or any(dim <= 0 for dim in shape):
-                    raise AppError(
-                        status_code=422,
-                        code="invalid_nifti",
-                        message="Chỉ chấp nhận ảnh NIfTI scalar 3D có kích thước dương.",
-                    )
 
-                dtype = img.get_data_dtype()
-                if dtype.fields is not None or dtype.kind not in {"i", "u", "f"}:
-                    raise AppError(
-                        status_code=422,
-                        code="invalid_nifti",
-                        message=(
-                            "Chỉ chấp nhận dữ liệu cường độ số thực hoặc số nguyên "
-                            "(không nhận RGB/complex)."
-                        ),
-                    )
+def _validate_nifti_header(
+    header_cls: type[nib.Nifti1Header | nib.Nifti2Header],
+    header_bytes: bytes,
+    min_hdr: int,
+) -> tuple[list[int], list[float], np.ndarray, str, np.dtype[Any], int, int, float, float]:
+    try:
+        header = header_cls.from_fileobj(io.BytesIO(header_bytes))
+    except _NIFTI_HEADER_ERRORS as exc:
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Không thể đọc header NIfTI hợp lệ.",
+        ) from exc
 
-                spatial_unit, _ = img.header.get_xyzt_units()
-                unit_scale = _SPATIAL_UNIT_SCALE_TO_MM.get(str(spatial_unit))
-                if unit_scale is None:
-                    raise AppError(
-                        status_code=422,
-                        code="invalid_nifti",
-                        message="Đơn vị không gian NIfTI không xác định hoặc không được hỗ trợ.",
-                    )
+    try:
+        shape = [int(dim) for dim in header.get_data_shape()]
+        if len(shape) != 3 or any(dim <= 0 for dim in shape):
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Chỉ chấp nhận ảnh NIfTI scalar 3D có kích thước dương.",
+            )
 
-                qform_raw, qcode = img.header.get_qform(coded=True)
-                sform_raw, scode = img.header.get_sform(coded=True)
-                qcode_int = int(qcode)
-                scode_int = int(scode)
-                if qcode_int < 0 or scode_int < 0:
-                    raise AppError(
-                        status_code=422,
-                        code="invalid_nifti",
-                        message="Mã qform_code/sform_code của NIfTI không hợp lệ.",
-                    )
-                if qcode_int == 0 and scode_int == 0:
-                    raise AppError(
-                        status_code=422,
-                        code="invalid_nifti",
-                        message="Tệp NIfTI thiếu hệ tọa độ không gian vật lý (qform/sform).",
-                    )
+        dtype = header.get_data_dtype()
+        if dtype.fields is not None or dtype.kind not in {"i", "u", "f"}:
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message=(
+                    "Chỉ chấp nhận dữ liệu cường độ số thực hoặc số nguyên "
+                    "(không nhận RGB/complex)."
+                ),
+            )
 
-                raw_vox_offset = int(img.header.get_data_offset())
-                single_vox_offset = int(img.header.single_vox_offset)
-            except AppError:
-                raise
-            except _NIFTI_HEADER_ERRORS as exc:
+        spatial_unit, _ = header.get_xyzt_units()
+        unit_scale = _SPATIAL_UNIT_SCALE_TO_MM.get(str(spatial_unit))
+        if unit_scale is None:
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Đơn vị không gian NIfTI không xác định hoặc không được hỗ trợ.",
+            )
+
+        qform_raw, qcode = header.get_qform(coded=True)
+        sform_raw, scode = header.get_sform(coded=True)
+        qcode_int = int(qcode)
+        scode_int = int(scode)
+        if qcode_int < 0 or scode_int < 0:
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Mã qform_code/sform_code của NIfTI không hợp lệ.",
+            )
+        if qcode_int == 0 and scode_int == 0:
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Tệp NIfTI thiếu hệ tọa độ không gian vật lý (qform/sform).",
+            )
+
+        raw_vox_offset = int(header.get_data_offset())
+        single_vox_offset = int(header.single_vox_offset)
+        raw_slope, raw_inter = header.get_slope_inter()
+    except AppError:
+        raise
+    except _NIFTI_HEADER_ERRORS as exc:
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Header NIfTI chứa trường dữ liệu không hợp lệ hoặc bị hỏng.",
+        ) from exc
+
+    qform_mm: np.ndarray | None = None
+    if qcode_int > 0 and qform_raw is not None:
+        qform_mm = np.array(qform_raw, dtype=np.float64, copy=True)
+        qform_mm[:3, :] *= unit_scale
+
+    sform_mm: np.ndarray | None = None
+    if scode_int > 0 and sform_raw is not None:
+        sform_mm = np.array(sform_raw, dtype=np.float64, copy=True)
+        sform_mm[:3, :] *= unit_scale
+
+    if qform_mm is not None and sform_mm is not None:
+        if not np.allclose(qform_mm, sform_mm, rtol=0.0, atol=1e-2):
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Ma trận qform và sform của NIfTI mâu thuẫn đáng kể.",
+            )
+
+    affine_mm = sform_mm if sform_mm is not None else qform_mm
+    if affine_mm is None or affine_mm.shape != (4, 4) or not np.isfinite(affine_mm).all():
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Ma trận affine không hợp lệ.",
+        )
+
+    det = abs(float(np.linalg.det(affine_mm[:3, :3])))
+    if not np.isfinite(det) or det <= 1e-8:
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Ma trận affine suy biến (không khả nghịch).",
+        )
+
+    spacing_mm = [float(np.linalg.norm(affine_mm[:3, idx])) for idx in range(3)]
+    if any(not np.isfinite(s) or s <= 0.0 for s in spacing_mm):
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Voxel spacing phải dương và hữu hạn.",
+        )
+
+    _, orientation = extract_valid_orientation(affine_mm)
+
+    num_voxels = math.prod(shape)
+    raw_voxel_bytes = num_voxels * max(1, int(dtype.itemsize))
+    if raw_vox_offset < 0 or (0 < raw_vox_offset < min_hdr):
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message="Header NIfTI có vox_offset không hợp lệ.",
+        )
+    effective_vox_offset = raw_vox_offset if raw_vox_offset > 0 else single_vox_offset
+    slope = 1.0 if raw_slope is None else float(raw_slope)
+    inter = 0.0 if raw_inter is None else float(raw_inter)
+
+    return (
+        shape,
+        spacing_mm,
+        affine_mm,
+        orientation,
+        dtype,
+        effective_vox_offset,
+        raw_voxel_bytes,
+        slope,
+        inter,
+    )
+
+
+def _check_voxel_chunk_finite(
+    aligned_bytes: bytes,
+    *,
+    dtype: np.dtype[Any],
+    slope: float,
+    inter: float,
+    needs_scaled_check: bool,
+) -> None:
+    arr = np.frombuffer(aligned_bytes, dtype=dtype)
+    if dtype.kind == "f" and not np.isfinite(arr).all():
+        raise AppError(
+            status_code=422,
+            code="non_finite_intensity",
+            message="Dữ liệu cường độ chứa giá trị NaN hoặc Inf không hợp lệ.",
+        )
+    if needs_scaled_check:
+        scaled = arr.astype(np.float64) * slope + inter
+        if not np.isfinite(scaled).all():
+            raise AppError(
+                status_code=422,
+                code="non_finite_intensity",
+                message="Dữ liệu cường độ chứa giá trị NaN hoặc Inf không hợp lệ.",
+            )
+
+
+def _read_stream_chunk(stream: Any, size: int, is_gzip: bool) -> bytes:
+    try:
+        return stream.read(size)
+    except (EOFError, OSError, gzip.BadGzipFile, zlib.error) as exc:
+        msg = "Tệp .nii.gz bị hỏng hoặc cắt cụt." if is_gzip else "Tệp NIfTI bị hỏng hoặc cắt cụt."
+        raise AppError(
+            status_code=422,
+            code="invalid_nifti",
+            message=msg,
+        ) from exc
+
+
+def _inspect_nifti_stream(
+    staged_path: Path,
+    *,
+    is_gzip: bool,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> tuple[list[int], list[float], list[list[float]], str, str]:
+    """Validate a staged .nii or .nii.gz in a single streaming pass with zero temp files."""
+    raw_file_size = 0
+    if is_gzip:
+        with open(staged_path, "rb") as magic_probe:
+            magic = magic_probe.read(2)
+        if magic != b"\x1f\x8b":
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message="Tệp .nii.gz không đúng chữ ký nén gzip.",
+            )
+        stream_ctx: Any = gzip.GzipFile(filename=staged_path, mode="rb")
+    else:
+        raw_file_size = staged_path.stat().st_size
+        stream_ctx = open(staged_path, "rb")
+
+    with stream_ctx as stream:
+        head_buf = bytearray()
+        while len(head_buf) < 540:
+            piece = _read_stream_chunk(stream, 540 - len(head_buf), is_gzip)
+            if not piece:
+                break
+            head_buf.extend(piece)
+            if len(head_buf) > max_decompressed_bytes:
                 raise AppError(
-                    status_code=422,
-                    code="invalid_nifti",
-                    message="Header NIfTI chứa trường dữ liệu không hợp lệ hoặc bị hỏng.",
-                ) from exc
-
-            qform_mm: np.ndarray | None = None
-            if qcode_int > 0 and qform_raw is not None:
-                qform_mm = np.array(qform_raw, dtype=np.float64, copy=True)
-                qform_mm[:3, :] *= unit_scale
-
-            sform_mm: np.ndarray | None = None
-            if scode_int > 0 and sform_raw is not None:
-                sform_mm = np.array(sform_raw, dtype=np.float64, copy=True)
-                sform_mm[:3, :] *= unit_scale
-
-            if qform_mm is not None and sform_mm is not None:
-                if not np.allclose(qform_mm, sform_mm, rtol=0.0, atol=1e-2):
-                    raise AppError(
-                        status_code=422,
-                        code="invalid_nifti",
-                        message="Ma trận qform và sform của NIfTI mâu thuẫn đáng kể.",
-                    )
-
-            affine_mm = sform_mm if sform_mm is not None else qform_mm
-            if affine_mm is None or affine_mm.shape != (4, 4) or not np.isfinite(affine_mm).all():
-                raise AppError(
-                    status_code=422,
-                    code="invalid_nifti",
-                    message="Ma trận affine không hợp lệ.",
+                    status_code=413,
+                    code="payload_too_large",
+                    message="Kích thước sau giải nén vượt quá giới hạn an toàn.",
                 )
 
-            det = abs(float(np.linalg.det(affine_mm[:3, :3])))
-            if not np.isfinite(det) or det <= 1e-8:
-                raise AppError(
-                    status_code=422,
-                    code="invalid_nifti",
-                    message="Ma trận affine suy biến (không khả nghịch).",
-                )
+        head = bytes(head_buf)
+        stream_pos = len(head)
+        header_cls, min_hdr = _probe_nifti_header_class(head)
+        (
+            shape,
+            spacing_mm,
+            affine_mm,
+            orientation,
+            dtype,
+            effective_vox_offset,
+            raw_voxel_bytes,
+            slope,
+            inter,
+        ) = _validate_nifti_header(header_cls, head[:min_hdr], min_hdr)
 
-            spacing_mm = [float(np.linalg.norm(affine_mm[:3, idx])) for idx in range(3)]
-            if any(not np.isfinite(s) or s <= 0.0 for s in spacing_mm):
-                raise AppError(
-                    status_code=422,
-                    code="invalid_nifti",
-                    message="Voxel spacing phải dương và hữu hạn.",
-                )
+        vox_start = effective_vox_offset
+        vox_end = effective_vox_offset + raw_voxel_bytes
 
-            _, orientation = extract_valid_orientation(affine_mm)
-
-            num_voxels = math.prod(shape)
-            raw_voxel_bytes = num_voxels * max(1, int(dtype.itemsize))
-            min_hdr = 348 if image_cls is nib.Nifti1Image else 540
-            if raw_vox_offset < 0 or (0 < raw_vox_offset < min_hdr):
-                raise AppError(
-                    status_code=422,
-                    code="invalid_nifti",
-                    message="Header NIfTI có vox_offset không hợp lệ.",
-                )
-            effective_vox_offset = raw_vox_offset if raw_vox_offset > 0 else single_vox_offset
-            file_size = nii_path.stat().st_size
-            if effective_vox_offset + raw_voxel_bytes > file_size:
+        # For uncompressed .nii check real file size first so forged giant dims return 422 not 413.
+        if not is_gzip:
+            if vox_end > raw_file_size:
                 raise AppError(
                     status_code=422,
                     code="invalid_nifti",
@@ -609,84 +756,101 @@ def _inspect_nifti_file(
                     message="Kích thước dữ liệu voxel vượt quá giới hạn an toàn.",
                 )
 
-            max_tile_elems = 1_048_576
-            sx, sy, sz = shape
-            # NIfTI voxel data is stored in Fortran order (X fastest, then Y, then Z), so walk
-            # contiguous X-first slabs to avoid hundreds of thousands of random seek+read syscalls.
-            x_step = max(1, min(sx, max_tile_elems))
-            y_step = max(1, min(sy, max(1, max_tile_elems // x_step)))
-            z_step = max(1, min(sz, max(1, max_tile_elems // (x_step * y_step))))
+        scaling_is_non_finite = not (math.isfinite(slope) and math.isfinite(inter))
+        needs_scaled_check = (
+            scaling_is_non_finite
+            or (dtype.kind == "f" and dtype.itemsize >= 8 and (slope != 1.0 or inter != 0.0))
+            or abs(slope) > 1e100
+            or abs(inter) > 1e100
+        )
+        needs_voxel_scan = (dtype.kind == "f") or needs_scaled_check
 
-            for z0 in range(0, sz, z_step):
-                z1 = min(sz, z0 + z_step)
-                for y0 in range(0, sy, y_step):
-                    y1 = min(sy, y0 + y_step)
-                    for x0 in range(0, sx, x_step):
-                        x1 = min(sx, x0 + x_step)
-                        try:
-                            slab = np.asanyarray(img.dataobj[x0:x1, y0:y1, z0:z1])
-                        except (*_NIFTI_HEADER_ERRORS, zlib.error) as exc:
-                            raise AppError(
-                                status_code=422,
-                                code="invalid_nifti",
-                                message="Dữ liệu voxel NIfTI bị hỏng hoặc cắt cụt.",
-                            ) from exc
+        itemsize = max(1, int(dtype.itemsize))
+        rem = b""
 
-                        if slab.shape != (x1 - x0, y1 - y0, z1 - z0):
-                            raise AppError(
-                                status_code=422,
-                                code="invalid_nifti",
-                                message="Kích thước dữ liệu voxel không khớp với header.",
-                            )
+        def _process_chunk(chunk_start: int, chunk_bytes: bytes) -> None:
+            nonlocal rem
+            if not needs_voxel_scan or not chunk_bytes:
+                return
+            chunk_end = chunk_start + len(chunk_bytes)
+            overlap_start = max(chunk_start, vox_start)
+            overlap_end = min(chunk_end, vox_end)
+            if overlap_start >= overlap_end:
+                return
+            piece = chunk_bytes[overlap_start - chunk_start : overlap_end - chunk_start]
+            data = rem + piece if rem else piece
+            rem_len = len(data) % itemsize
+            if rem_len:
+                aligned = data[:-rem_len]
+                rem = data[-rem_len:]
+            else:
+                aligned = data
+                rem = b""
+            if aligned:
+                _check_voxel_chunk_finite(
+                    aligned,
+                    dtype=dtype,
+                    slope=slope,
+                    inter=inter,
+                    needs_scaled_check=needs_scaled_check,
+                )
 
-                        if not np.isfinite(slab).all():
-                            raise AppError(
-                                status_code=422,
-                                code="non_finite_intensity",
-                                message="Dữ liệu cường độ chứa giá trị NaN hoặc Inf không hợp lệ.",
-                            )
-                        del slab
+        if len(head) > min_hdr:
+            _process_chunk(min_hdr, head[min_hdr:])
 
-            return (
-                shape,
-                [float(s) for s in spacing_mm],
-                [[float(cell) for cell in row] for row in affine_mm.tolist()],
-                orientation,
-                str(dtype),
+        while True:
+            chunk = _read_stream_chunk(stream, _CHUNK_SIZE, is_gzip)
+            if not chunk:
+                break
+            chunk_start = stream_pos
+            stream_pos += len(chunk)
+            if stream_pos > max_decompressed_bytes:
+                raise AppError(
+                    status_code=413,
+                    code="payload_too_large",
+                    message="Kích thước sau giải nén vượt quá giới hạn an toàn.",
+                )
+            _process_chunk(chunk_start, chunk)
+
+        if stream_pos < vox_end:
+            raise AppError(
+                status_code=422,
+                code="invalid_nifti",
+                message=("Header NIfTI khai báo kích thước voxel vượt quá dung lượng tệp thực tế."),
             )
-        finally:
-            img.uncache()
+        if raw_voxel_bytes > max_decompressed_bytes:
+            raise AppError(
+                status_code=413,
+                code="payload_too_large",
+                message="Kích thước dữ liệu voxel vượt quá giới hạn an toàn.",
+            )
+
+        return (
+            shape,
+            [float(s) for s in spacing_mm],
+            [[float(cell) for cell in row] for row in affine_mm.tolist()],
+            orientation,
+            str(dtype),
+        )
 
 
 def _decompress_and_inspect_sync(
     *,
     staged_path: Path,
-    staging_root: Path,
+    staging_root: Path,  # retained for call-site compatibility
     is_gzip: bool,
     max_decompressed_bytes: int,
 ) -> tuple[list[int], list[float], list[list[float]], str, str]:
-    temp_nii: Path | None = None
+    _ = staging_root
     try:
-        if is_gzip:
-            temp_nii = _decompress_gzip_bounded(
-                staged_path,
-                max_decompressed_bytes=max_decompressed_bytes,
-                temp_dir=staging_root,
-            )
-            inspect_path = temp_nii
-        else:
-            inspect_path = staged_path
-
-        return _inspect_nifti_file(
-            inspect_path,
+        return _inspect_nifti_stream(
+            staged_path,
+            is_gzip=is_gzip,
             max_decompressed_bytes=max_decompressed_bytes,
         )
     except Exception:
         staged_path.unlink(missing_ok=True)
         raise
-    finally:
-        if temp_nii is not None:
-            temp_nii.unlink(missing_ok=True)
 
 
 async def validate_and_stage_nifti_upload(
@@ -696,14 +860,17 @@ async def validate_and_stage_nifti_upload(
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ) -> ValidatedNiftiUpload:
-    """Stream an uploaded NIfTI file to staging, decompress safely if .nii.gz, and validate."""
+    """Stream an uploaded NIfTI file to staging and validate in a single pass."""
     is_gzip, media_type = _detect_nifti_extension(upload.filename)
+    t_stage_start = time.perf_counter()
     staged_file, staged_path = await _stream_upload_to_staging(
         upload=upload,
         storage=storage,
         max_upload_bytes=max_upload_bytes,
     )
+    stage_ms = (time.perf_counter() - t_stage_start) * 1000.0
 
+    t_val_start = time.perf_counter()
     shape, spacing_mm, affine, orientation, datatype = await asyncio.to_thread(
         _decompress_and_inspect_sync,
         staged_path=staged_path,
@@ -711,6 +878,7 @@ async def validate_and_stage_nifti_upload(
         is_gzip=is_gzip,
         max_decompressed_bytes=max_decompressed_bytes,
     )
+    validate_ms = (time.perf_counter() - t_val_start) * 1000.0
 
     return ValidatedNiftiUpload(
         staged_file=staged_file,
@@ -722,4 +890,6 @@ async def validate_and_stage_nifti_upload(
         datatype=datatype,
         size_bytes=staged_file.size_bytes,
         sha256=staged_file.sha256,
+        stage_ms=stage_ms,
+        validate_ms=validate_ms,
     )

@@ -17,7 +17,8 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
-_CHUNK_SIZE = 65536
+_CHUNK_SIZE = 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +168,14 @@ class LocalStorageAdapter:
             size_bytes=total_bytes,
         )
 
-    def commit(self, staging_key: str, *, target_key: str | None = None) -> StoredObject:
+    def commit(
+        self,
+        staging_key: str,
+        *,
+        target_key: str | None = None,
+        precomputed_sha256: str | None = None,
+        precomputed_size_bytes: int | None = None,
+    ) -> StoredObject:
         """Atomically promote a staged file to an immutable committed object."""
         _, src_path = self._resolve_under(self.staging_root, staging_key)
         dest_input = target_key if target_key is not None else str(uuid.uuid4())
@@ -180,23 +188,38 @@ class LocalStorageAdapter:
         if dst_path.exists():
             raise FileExistsError("Target storage object already exists")
 
-        digest = hashlib.sha256()
-        total_bytes = 0
-        with open(src_path, "rb") as handle:
-            while True:
-                chunk = handle.read(_CHUNK_SIZE)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                total_bytes += len(chunk)
+        resolved_sha256: str | None = None
+        resolved_size: int | None = None
+        if (
+            precomputed_sha256 is not None
+            and precomputed_size_bytes is not None
+            and precomputed_size_bytes >= 0
+            and _SHA256_HEX_RE.fullmatch(precomputed_sha256)
+            and src_path.stat().st_size == precomputed_size_bytes
+        ):
+            resolved_sha256 = precomputed_sha256
+            resolved_size = precomputed_size_bytes
+
+        if resolved_sha256 is None or resolved_size is None:
+            digest = hashlib.sha256()
+            total_bytes = 0
+            with open(src_path, "rb") as handle:
+                while True:
+                    chunk = handle.read(_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    total_bytes += len(chunk)
+            resolved_sha256 = digest.hexdigest()
+            resolved_size = total_bytes
 
         os.replace(src_path, dst_path)
         os.utime(dst_path, None)
         self._chmod_file(dst_path)
         return StoredObject(
             storage_key=validated_target,
-            sha256=digest.hexdigest(),
-            size_bytes=total_bytes,
+            sha256=resolved_sha256,
+            size_bytes=resolved_size,
         )
 
     def open(self, storage_key: str, mode: str = "rb") -> BinaryIO:

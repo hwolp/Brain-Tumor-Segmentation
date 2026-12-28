@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FlaskConical, Play, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { FlaskConical, Play, RefreshCw, Search, Trash2, Upload, XCircle } from 'lucide-react';
 import { useAuthStore } from '@/app/auth-store';
 import {
   createAdminBenchmark,
@@ -10,7 +10,14 @@ import {
   fetchAdminWorkers,
   fetchSystemAvailability,
 } from '@/shared/api/endpoints';
-import { normalizeApiError } from '@/shared/api/errors';
+import { isAbortError, normalizeApiError } from '@/shared/api/errors';
+import {
+  formatBytesMiB,
+  formatTransferSpeed,
+  type UploadProgressInfo,
+  type UploadTransferStats,
+} from '@/shared/api/networkConfig';
+import { matchBratsFiles } from '@/shared/api/niftiUploadPrep';
 import { useQueryErrorToast } from '@/shared/api/useQueryErrorToast';
 import type { AdminBenchmarkSummaryDto, VolumeModality } from '@/shared/api/types';
 import { formatDateTimeVN } from '@/shared/lib/datetime';
@@ -56,12 +63,70 @@ export function AdminBenchmarksPage() {
   const [t1File, setT1File] = React.useState<File | null>(null);
   const [t2File, setT2File] = React.useState<File | null>(null);
   const [gtMaskFile, setGtMaskFile] = React.useState<File | null>(null);
+  const [uploadProgress, setUploadProgress] = React.useState<UploadProgressInfo | null>(null);
+  const [isQuickDragOver, setIsQuickDragOver] = React.useState(false);
 
+  const uploadAbortRef = React.useRef<AbortController | null>(null);
+  const lastTransferStatsRef = React.useRef<UploadTransferStats | null>(null);
+  const quickSelectInputRef = React.useRef<HTMLInputElement | null>(null);
   const flairInputRef = React.useRef<HTMLInputElement | null>(null);
   const t1ceInputRef = React.useRef<HTMLInputElement | null>(null);
   const t1InputRef = React.useRef<HTMLInputElement | null>(null);
   const t2InputRef = React.useRef<HTMLInputElement | null>(null);
   const gtMaskInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+    };
+  }, []);
+
+  const handleQuickSelectFiles = (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    const { matched, segFile, unmatchedFiles, suggestedTitle } = matchBratsFiles(files, {
+      includeSeg: true,
+    });
+    const assignedLabels: string[] = [];
+    if (matched.flair) {
+      setFlairFile(matched.flair);
+      assignedLabels.push('FLAIR');
+    }
+    if (matched.t1ce) {
+      setT1ceFile(matched.t1ce);
+      assignedLabels.push('T1ce');
+    }
+    if (matched.t1) {
+      setT1File(matched.t1);
+      assignedLabels.push('T1');
+    }
+    if (matched.t2) {
+      setT2File(matched.t2);
+      assignedLabels.push('T2');
+    }
+    if (segFile) {
+      setGtMaskFile(segFile);
+      assignedLabels.push('seg');
+    }
+    if (!title.trim() && suggestedTitle) {
+      setTitle(suggestedTitle);
+    }
+    if (assignedLabels.length > 0) {
+      pushToast({
+        variant: 'info',
+        title: `Đã gán tự động ${assignedLabels.length} tệp kiểm định`,
+        description: `Nhận diện: ${assignedLabels.join(', ')}.`,
+      });
+    }
+    if (unmatchedFiles.length > 0) {
+      pushToast({
+        variant: 'warning',
+        title: 'Một số tệp không khớp quy ước tên BraTS',
+        description: `Bỏ qua: ${unmatchedFiles.map((f) => f.name).join(', ')}.`,
+      });
+    }
+  };
 
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<AdminBenchmarkSummaryDto | null>(null);
@@ -156,6 +221,10 @@ export function AdminBenchmarksPage() {
           'Mô hình ResNet34-FiLM V2 yêu cầu tải lên đủ 4 xung MRI: FLAIR, T1ce, T1, T2 và Nhãn bác sĩ (seg).',
         );
       }
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
+      lastTransferStatsRef.current = null;
+      setUploadProgress(null);
       return createAdminBenchmark(
         {
           title,
@@ -167,10 +236,21 @@ export function AdminBenchmarksPage() {
           t2: t2File,
           gtMask: gtMaskFile,
         },
-        { fixtureMode },
+        {
+          fixtureMode,
+          signal: controller.signal,
+          onProgress: (info) => setUploadProgress(info),
+          onTransferStats: (stats) => {
+            lastTransferStatsRef.current = stats;
+          },
+        },
       );
     },
     onSuccess: async (created) => {
+      const stats = lastTransferStatsRef.current;
+      uploadAbortRef.current = null;
+      lastTransferStatsRef.current = null;
+      setUploadProgress(null);
       setTitle('');
       setNotes('');
       setFlairFile(null);
@@ -178,6 +258,7 @@ export function AdminBenchmarksPage() {
       setT1File(null);
       setT2File(null);
       setGtMaskFile(null);
+      if (quickSelectInputRef.current) quickSelectInputRef.current.value = '';
       if (flairInputRef.current) flairInputRef.current.value = '';
       if (t1ceInputRef.current) t1ceInputRef.current.value = '';
       if (t1InputRef.current) t1InputRef.current.value = '';
@@ -187,13 +268,31 @@ export function AdminBenchmarksPage() {
       await queryClient.invalidateQueries({
         queryKey: ['admin', user?.id ?? 'anon', 'benchmarks'],
       });
+      const timingNote =
+        stats && stats.totalMs > 0
+          ? ` (tải lên ${(stats.totalMs / 1000).toFixed(1)}s${
+              stats.compressed
+                ? `, nén ${formatBytesMiB(stats.originalBytes)} → ${formatBytesMiB(stats.wireBytes)}`
+                : ''
+            })`
+          : '';
       pushToast({
         variant: 'success',
         title: 'Đã tạo lượt kiểm định AI',
-        description: `Đã xếp hàng cho worker "${created.target_worker_id}".`,
+        description: `Đã xếp hàng cho worker "${created.target_worker_id}"${timingNote}.`,
       });
     },
     onError: (err) => {
+      uploadAbortRef.current = null;
+      lastTransferStatsRef.current = null;
+      setUploadProgress(null);
+      if (isAbortError(err)) {
+        pushToast({
+          variant: 'info',
+          title: 'Đã hủy tải bộ kiểm định AI',
+        });
+        return;
+      }
       const normalized = normalizeApiError(err);
       pushToast({
         variant: 'error',
@@ -413,6 +512,62 @@ export function AdminBenchmarksPage() {
             }
           }}
         >
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsQuickDragOver(true);
+            }}
+            onDragLeave={() => setIsQuickDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsQuickDragOver(false);
+              if (e.dataTransfer.files?.length) {
+                handleQuickSelectFiles(e.dataTransfer.files);
+              }
+            }}
+            className={`flex flex-col gap-3 rounded-[var(--radius-inner)] border border-dashed p-3.5 transition-colors sm:flex-row sm:items-center sm:justify-between md:col-span-2 ${
+              isQuickDragOver
+                ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)]'
+                : 'border-[var(--color-rule)] bg-[var(--color-paper)]/60'
+            }`}
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-[var(--color-ink)]">
+                Chọn nhanh bộ 5 tệp BraTS2020 (FLAIR, T1ce, T1, T2, seg)
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Kéo thả hoặc chọn nhiều tệp cùng lúc để tự động điền 5 ô bên dưới và gợi ý tên bài kiểm định.
+              </p>
+            </div>
+            <div className="shrink-0">
+              <input
+                ref={quickSelectInputRef}
+                type="file"
+                multiple
+                accept=".nii,.nii.gz,.gz"
+                className="sr-only"
+                aria-label="Chọn nhanh bộ 5 tệp kiểm định BraTS2020"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    handleQuickSelectFiles(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={createMutation.isPending}
+                onClick={() => quickSelectInputRef.current?.click()}
+              >
+                <Upload className="size-4" aria-hidden="true" />
+                Chọn nhanh bộ 5 tệp
+              </Button>
+            </div>
+          </div>
+
           <FormField id="bench-title" label="Tên bài kiểm định" required>
             {(controlProps) => (
               <Input
@@ -456,7 +611,12 @@ export function AdminBenchmarksPage() {
             )}
           </div>
 
-          <FormField id="bench-flair" label="Xung FLAIR (.nii / .nii.gz)" required>
+          <FormField
+            id="bench-flair"
+            label="Xung FLAIR (.nii / .nii.gz)"
+            helperText={flairFile ? `Đã chọn: ${flairFile.name} (${formatBytesMiB(flairFile.size)})` : undefined}
+            required
+          >
             {(controlProps) => (
               <input
                 {...controlProps}
@@ -469,7 +629,12 @@ export function AdminBenchmarksPage() {
             )}
           </FormField>
 
-          <FormField id="bench-t1ce" label="Xung T1ce (.nii / .nii.gz)" required>
+          <FormField
+            id="bench-t1ce"
+            label="Xung T1ce (.nii / .nii.gz)"
+            helperText={t1ceFile ? `Đã chọn: ${t1ceFile.name} (${formatBytesMiB(t1ceFile.size)})` : undefined}
+            required
+          >
             {(controlProps) => (
               <input
                 {...controlProps}
@@ -482,7 +647,12 @@ export function AdminBenchmarksPage() {
             )}
           </FormField>
 
-          <FormField id="bench-t1" label="Xung T1 (.nii / .nii.gz)" required={requiresT1}>
+          <FormField
+            id="bench-t1"
+            label="Xung T1 (.nii / .nii.gz)"
+            helperText={t1File ? `Đã chọn: ${t1File.name} (${formatBytesMiB(t1File.size)})` : undefined}
+            required={requiresT1}
+          >
             {(controlProps) => (
               <input
                 {...controlProps}
@@ -495,7 +665,12 @@ export function AdminBenchmarksPage() {
             )}
           </FormField>
 
-          <FormField id="bench-t2" label="Xung T2 (.nii / .nii.gz)" required={requiresT2}>
+          <FormField
+            id="bench-t2"
+            label="Xung T2 (.nii / .nii.gz)"
+            helperText={t2File ? `Đã chọn: ${t2File.name} (${formatBytesMiB(t2File.size)})` : undefined}
+            required={requiresT2}
+          >
             {(controlProps) => (
               <input
                 {...controlProps}
@@ -511,6 +686,7 @@ export function AdminBenchmarksPage() {
           <FormField
             id="bench-gt"
             label="Nhãn chuẩn bác sĩ seg (.nii / .nii.gz — nhãn BraTS {0, 1, 2, 4})"
+            helperText={gtMaskFile ? `Đã chọn: ${gtMaskFile.name} (${formatBytesMiB(gtMaskFile.size)})` : undefined}
             required
           >
             {(controlProps) => (
@@ -538,7 +714,88 @@ export function AdminBenchmarksPage() {
             )}
           </FormField>
 
+          {createMutation.isPending && uploadProgress && (
+            <div className="flex flex-col gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-3 md:col-span-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[var(--text-primary)]">
+                  {uploadProgress.phase === 'compressing'
+                    ? 'Đang nén gzip song song 5 tệp trên trình duyệt...'
+                    : uploadProgress.phase === 'validating'
+                      ? 'Đang kiểm tra hình học và nhãn chuẩn trên máy chủ...'
+                      : uploadProgress.phase === 'retrying'
+                        ? `Mạng tạm gián đoạn, thử lại lần ${uploadProgress.attempt ?? 2}/${uploadProgress.maxAttempts ?? 3}...`
+                        : 'Đang tải bộ kiểm định lên máy chủ...'}
+                </span>
+                <span className="font-mono font-medium tabular-nums text-[var(--action-primary)]">
+                  {uploadProgress.phase === 'validating'
+                    ? '100%'
+                    : uploadProgress.phase === 'compressing'
+                      ? 'Đang nén'
+                      : `${uploadProgress.progressPercent}%`}
+                </span>
+              </div>
+              <div
+                role="progressbar"
+                aria-label="Tiến độ tải bộ kiểm định AI"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={
+                  uploadProgress.phase === 'validating'
+                    ? 100
+                    : uploadProgress.phase === 'compressing'
+                      ? 0
+                      : uploadProgress.progressPercent
+                }
+                className="h-2 w-full overflow-hidden rounded-md bg-[var(--bg-surface)]"
+              >
+                <div
+                  className={`h-full w-full origin-left rounded-md transition-transform duration-200 ease-[var(--ease-out)] ${
+                    uploadProgress.phase === 'retrying'
+                      ? 'bg-[var(--status-warning)]'
+                      : uploadProgress.phase === 'validating'
+                        ? 'bg-[var(--status-info)]'
+                        : 'bg-[var(--action-primary)]'
+                  } ${uploadProgress.phase === 'compressing' ? 'animate-pulse' : ''}`}
+                  style={{
+                    transform: `scaleX(${
+                      uploadProgress.phase === 'validating'
+                        ? 1
+                        : uploadProgress.phase === 'compressing'
+                          ? 0.25
+                          : Math.min(1, Math.max(0, uploadProgress.progressPercent / 100))
+                    })`,
+                  }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)] tabular-nums">
+                <span>
+                  {uploadProgress.phase === 'compressing'
+                    ? `Dung lượng gốc: ${formatBytesMiB(uploadProgress.originalBytes ?? uploadProgress.totalBytes)}`
+                    : `${formatBytesMiB(uploadProgress.loadedBytes)} / ${formatBytesMiB(uploadProgress.totalBytes)}${
+                        uploadProgress.speedBytesPerSec && uploadProgress.speedBytesPerSec > 0
+                          ? ` · ${formatTransferSpeed(uploadProgress.speedBytesPerSec)}`
+                          : ''
+                      }${
+                        uploadProgress.compressed && uploadProgress.originalBytes && uploadProgress.wireBytes
+                          ? ` (nén ${formatBytesMiB(uploadProgress.originalBytes)} → ${formatBytesMiB(uploadProgress.wireBytes)})`
+                          : ''
+                      }`}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-end gap-3 md:col-span-2">
+            {createMutation.isPending && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => uploadAbortRef.current?.abort()}
+              >
+                <XCircle className="size-4" aria-hidden="true" />
+                Hủy tải lên
+              </Button>
+            )}
             <Button
               type="submit"
               disabled={!canSubmit}

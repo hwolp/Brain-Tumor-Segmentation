@@ -36,6 +36,8 @@ services:
         "8000",
         "--proxy-headers",
         "--forwarded-allow-ips=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+        "--timeout-keep-alive",
+        "65",
       ]
     environment:
       APP_ENV: ${APP_ENV:-local}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ import os
 import signal
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,14 @@ from worker.model import CheckpointVerificationError
 
 logger = logging.getLogger("bts.worker")
 _INTERNAL_PREFIX = "/api/v1/internal"
+_DOWNLOAD_CHUNK_SIZE = 524288
+_RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+_MAX_RETRY_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = (0.5, 1.0)
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in _RETRYABLE_STATUS_CODES
 
 
 def resolve_worker_device(raw_device: str) -> str:
@@ -43,15 +53,51 @@ class WorkerClient:
         self.base_url = base_url.rstrip("/") + _INTERNAL_PREFIX
         self.client = httpx.Client(
             timeout=httpx.Timeout(timeout, connect=10.0),
+            limits=httpx.Limits(
+                max_connections=10,
+                max_keepalive_connections=6,
+                keepalive_expiry=60.0,
+            ),
             headers={"X-Worker-Token": token},
         )
 
-    def post(self, path: str, payload: dict[str, Any] | None = None) -> Any:
-        response = self.client.post(f"{self.base_url}{path}", json=payload)
-        response.raise_for_status()
-        if response.status_code == 204 or not response.content:
-            return None
-        return response.json()
+    def post(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        retry_on_transport: bool = True,
+    ) -> Any:
+        # /worker/claim assigns a server-side lease; only retry connect errors.
+        is_claim = path == "/worker/claim"
+        for attempt_idx in range(_MAX_RETRY_ATTEMPTS):
+            try:
+                response = self.client.post(f"{self.base_url}{path}", json=payload)
+                if (
+                    _is_retryable_status(response.status_code)
+                    and not is_claim
+                    and attempt_idx < _MAX_RETRY_ATTEMPTS - 1
+                ):
+                    time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
+                    continue
+                response.raise_for_status()
+                if response.status_code == 204 or not response.content:
+                    return None
+                return response.json()
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if attempt_idx < _MAX_RETRY_ATTEMPTS - 1:
+                    time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
+                    continue
+                raise
+            except httpx.TransportError:
+                if (
+                    retry_on_transport
+                    and not is_claim
+                    and attempt_idx < _MAX_RETRY_ATTEMPTS - 1
+                ):
+                    time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
+                    continue
+                raise
 
     def download(
         self,
@@ -63,31 +109,49 @@ class WorkerClient:
         lease_token: str,
         expected_sha256: str,
         target: Path,
-    ) -> None:
-        digest = hashlib.sha256()
-        with self.client.stream(
-            "GET",
-            f"{self.base_url}/files/{file_id}/content",
-            headers={
-                "X-Job-ID": job_id,
-                "X-Attempt-ID": attempt_id,
-                "X-Worker-ID": worker_id,
-                "X-Lease-Token": lease_token,
-            },
-        ) as streamed:
-            streamed.raise_for_status()
-            with target.open("wb") as output:
-                for chunk in streamed.iter_bytes(65536):
-                    output.write(chunk)
-                    digest.update(chunk)
-        if not hmac.compare_digest(expected_sha256, digest.hexdigest()):
-            target.unlink(missing_ok=True)
-            raise ValueError("downloaded input fingerprint mismatch")
+    ) -> int:
+        for attempt_idx in range(_MAX_RETRY_ATTEMPTS):
+            digest = hashlib.sha256()
+            total_bytes = 0
+            try:
+                with self.client.stream(
+                    "GET",
+                    f"{self.base_url}/files/{file_id}/content",
+                    headers={
+                        "X-Job-ID": job_id,
+                        "X-Attempt-ID": attempt_id,
+                        "X-Worker-ID": worker_id,
+                        "X-Lease-Token": lease_token,
+                    },
+                ) as streamed:
+                    if (
+                        _is_retryable_status(streamed.status_code)
+                        and attempt_idx < _MAX_RETRY_ATTEMPTS - 1
+                    ):
+                        time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
+                        continue
+                    streamed.raise_for_status()
+                    with target.open("wb") as output:
+                        for chunk in streamed.iter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                            output.write(chunk)
+                            digest.update(chunk)
+                            total_bytes += len(chunk)
+            except httpx.TransportError:
+                target.unlink(missing_ok=True)
+                if attempt_idx < _MAX_RETRY_ATTEMPTS - 1:
+                    time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
+                    continue
+                raise
+            if not hmac.compare_digest(expected_sha256, digest.hexdigest()):
+                target.unlink(missing_ok=True)
+                raise ValueError("downloaded input fingerprint mismatch")
+            return total_bytes
+        raise RuntimeError("download retry loop exited unexpectedly")
 
     def complete(
         self, *, job_id: str, attempt_id: str, worker_id: str, lease_token: str, result: Any
     ) -> None:
-        for attempt_idx in range(2):
+        for attempt_idx in range(_MAX_RETRY_ATTEMPTS):
             try:
                 with (
                     result.mask_path.open("rb") as mask,
@@ -109,10 +173,17 @@ class WorkerClient:
                         },
                         timeout=180.0,
                     )
+                    if (
+                        _is_retryable_status(response.status_code)
+                        and attempt_idx < _MAX_RETRY_ATTEMPTS - 1
+                    ):
+                        time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
+                        continue
                     response.raise_for_status()
                     return
             except httpx.TransportError:
-                if attempt_idx == 0:
+                if attempt_idx < _MAX_RETRY_ATTEMPTS - 1:
+                    time.sleep(_RETRY_BACKOFF_SECONDS[attempt_idx])
                     continue
                 raise
 
@@ -238,9 +309,13 @@ class InferenceWorker:
             with tempfile.TemporaryDirectory(prefix="bts-worker-") as tmp:
                 tmp_path = Path(tmp)
                 input_paths: dict[str, Path] = {}
-                for item in claim["files"]:
+                claim_files = list(claim["files"])
+                t_dl_start = time.perf_counter()
+                total_dl_bytes = 0
+
+                def _download_one(item: dict[str, Any]) -> tuple[str, Path, int]:
                     target = tmp_path / f"{item['modality']}.{item['extension']}"
-                    self.api.download(
+                    nbytes = self.api.download(
                         file_id=item["file_id"],
                         job_id=job_id,
                         attempt_id=attempt_id,
@@ -249,7 +324,22 @@ class InferenceWorker:
                         expected_sha256=item["sha256"],
                         target=target,
                     )
-                    input_paths[item["modality"]] = target
+                    return str(item["modality"]), target, int(nbytes or 0)
+
+                max_workers = min(4, max(1, len(claim_files)))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_download_one, item) for item in claim_files]
+                    for future in concurrent.futures.as_completed(futures):
+                        modality, target, nbytes = future.result()
+                        input_paths[modality] = target
+                        total_dl_bytes += nbytes
+                dl_elapsed = time.perf_counter() - t_dl_start
+                logger.info(
+                    "Downloaded %d inputs (%.2f MiB) in %.2fs",
+                    len(input_paths),
+                    total_dl_bytes / (1024 * 1024),
+                    dl_elapsed,
+                )
                 download_completed = True
 
                 def progress(stage: str, completed: int, total: int) -> None:

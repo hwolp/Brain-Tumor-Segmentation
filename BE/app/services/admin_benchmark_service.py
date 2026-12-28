@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import secrets
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -252,7 +253,9 @@ class AdminBenchmarkService:
         gt_mask_upload: UploadFile,
         request_id: str,
         ip_address: str,
+        timing_out: dict[str, float] | None = None,
     ) -> AdminBenchmarkDetailOut:
+        t_total_start = time.perf_counter()
         clean_title = title.strip()
         if not clean_title or len(clean_title) > 160:
             raise AppError(
@@ -308,26 +311,90 @@ class AdminBenchmarkService:
         committed_to_db = False
 
         try:
-            flair_val = await validate_and_stage_nifti_upload(
-                upload=flair_upload,
-                storage=self.storage,
-                max_upload_bytes=max_upload_bytes,
-                max_decompressed_bytes=max_decompressed_bytes,
-            )
-            flair_staged = flair_val.staged_file
+            gt_is_gzip, _ = _detect_nifti_extension(gt_mask_upload.filename)
+
+            async def _stage_gt() -> tuple[StagedFile, Path]:
+                return await _stream_upload_to_staging(
+                    upload=gt_mask_upload,
+                    storage=self.storage,
+                    max_upload_bytes=max_upload_bytes,
+                )
+
+            t_par_start = time.perf_counter()
+            task_names: list[str] = ["flair", "t1ce"]
+            tasks: list[Any] = [
+                validate_and_stage_nifti_upload(
+                    upload=flair_upload,
+                    storage=self.storage,
+                    max_upload_bytes=max_upload_bytes,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                ),
+                validate_and_stage_nifti_upload(
+                    upload=t1ce_upload,
+                    storage=self.storage,
+                    max_upload_bytes=max_upload_bytes,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                ),
+            ]
+            if t1_upload is not None:
+                task_names.append("t1")
+                tasks.append(
+                    validate_and_stage_nifti_upload(
+                        upload=t1_upload,
+                        storage=self.storage,
+                        max_upload_bytes=max_upload_bytes,
+                        max_decompressed_bytes=max_decompressed_bytes,
+                    )
+                )
+            if t2_upload is not None:
+                task_names.append("t2")
+                tasks.append(
+                    validate_and_stage_nifti_upload(
+                        upload=t2_upload,
+                        storage=self.storage,
+                        max_upload_bytes=max_upload_bytes,
+                        max_decompressed_bytes=max_decompressed_bytes,
+                    )
+                )
+            task_names.append("gt_raw")
+            tasks.append(_stage_gt())
+
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            validate_parallel_ms = (time.perf_counter() - t_par_start) * 1000.0
+
+            by_name: dict[str, Any] = {}
+            errors: list[BaseException] = []
+            for name, res in zip(task_names, results, strict=True):
+                if isinstance(res, BaseException):
+                    errors.append(res)
+                else:
+                    by_name[name] = res
+                    if name == "flair":
+                        flair_staged = res.staged_file
+                    elif name == "t1ce":
+                        t1ce_staged = res.staged_file
+                    elif name == "t1":
+                        t1_staged = res.staged_file
+                    elif name == "t2":
+                        t2_staged = res.staged_file
+                    elif name == "gt_raw":
+                        gt_raw_staged = res[0]
+
+            if errors:
+                first_app_err = next((e for e in errors if isinstance(e, AppError)), None)
+                raise first_app_err if first_app_err is not None else errors[0]
+
+            flair_val = by_name["flair"]
+            t1ce_val = by_name["t1ce"]
+            t1_val = by_name.get("t1")
+            t2_val = by_name.get("t2")
+            _, gt_raw_path = by_name["gt_raw"]
+
             flair_geom = VolumeGeometry(
                 shape=flair_val.shape,
                 spacing_mm=flair_val.spacing_mm,
                 affine=flair_val.affine,
             )
-
-            t1ce_val = await validate_and_stage_nifti_upload(
-                upload=t1ce_upload,
-                storage=self.storage,
-                max_upload_bytes=max_upload_bytes,
-                max_decompressed_bytes=max_decompressed_bytes,
-            )
-            t1ce_staged = t1ce_val.staged_file
 
             check_geometry_compatibility(
                 flair_geom,
@@ -337,16 +404,7 @@ class AdminBenchmarkService:
                     affine=t1ce_val.affine,
                 ),
             )
-
-            t1_val = None
-            if t1_upload is not None:
-                t1_val = await validate_and_stage_nifti_upload(
-                    upload=t1_upload,
-                    storage=self.storage,
-                    max_upload_bytes=max_upload_bytes,
-                    max_decompressed_bytes=max_decompressed_bytes,
-                )
-                t1_staged = t1_val.staged_file
+            if t1_val is not None:
                 check_geometry_compatibility(
                     flair_geom,
                     VolumeGeometry(
@@ -355,16 +413,7 @@ class AdminBenchmarkService:
                         affine=t1_val.affine,
                     ),
                 )
-
-            t2_val = None
-            if t2_upload is not None:
-                t2_val = await validate_and_stage_nifti_upload(
-                    upload=t2_upload,
-                    storage=self.storage,
-                    max_upload_bytes=max_upload_bytes,
-                    max_decompressed_bytes=max_decompressed_bytes,
-                )
-                t2_staged = t2_val.staged_file
+            if t2_val is not None:
                 check_geometry_compatibility(
                     flair_geom,
                     VolumeGeometry(
@@ -392,12 +441,7 @@ class AdminBenchmarkService:
                     ],
                 )
 
-            gt_is_gzip, _ = _detect_nifti_extension(gt_mask_upload.filename)
-            gt_raw_staged, gt_raw_path = await _stream_upload_to_staging(
-                upload=gt_mask_upload,
-                storage=self.storage,
-                max_upload_bytes=max_upload_bytes,
-            )
+            t_gt_start = time.perf_counter()
             canonical_gt = await asyncio.to_thread(
                 validate_and_canonicalize_mask,
                 file_path=gt_raw_path,
@@ -410,7 +454,8 @@ class AdminBenchmarkService:
             )
             canonical_temp = canonical_gt.canonical_nii_gz_path
             with canonical_temp.open("rb") as gt_handle:
-                gt_canon_staged = self.storage.put_temp(gt_handle)
+                gt_canon_staged = await asyncio.to_thread(self.storage.put_temp, gt_handle)
+            gt_mask_ms = (time.perf_counter() - t_gt_start) * 1000.0
 
             if self.db.get(WorkerInstance, clean_worker_id) is None:
                 raise AppError(
@@ -436,27 +481,48 @@ class AdminBenchmarkService:
                     message="Dung lượng lưu trữ hệ thống không đủ để lưu bộ kiểm định.",
                 )
 
-            flair_obj = self.storage.commit(flair_staged.staging_key)
+            t_commit_start = time.perf_counter()
+            flair_obj = self.storage.commit(
+                flair_staged.staging_key,
+                precomputed_sha256=flair_staged.sha256,
+                precomputed_size_bytes=flair_staged.size_bytes,
+            )
             flair_staged = None
             committed_keys.append(flair_obj.storage_key)
 
-            t1ce_obj = self.storage.commit(t1ce_staged.staging_key)
+            t1ce_obj = self.storage.commit(
+                t1ce_staged.staging_key,
+                precomputed_sha256=t1ce_staged.sha256,
+                precomputed_size_bytes=t1ce_staged.size_bytes,
+            )
             t1ce_staged = None
             committed_keys.append(t1ce_obj.storage_key)
 
             t1_obj = None
             if t1_staged is not None:
-                t1_obj = self.storage.commit(t1_staged.staging_key)
+                t1_obj = self.storage.commit(
+                    t1_staged.staging_key,
+                    precomputed_sha256=t1_staged.sha256,
+                    precomputed_size_bytes=t1_staged.size_bytes,
+                )
                 t1_staged = None
                 committed_keys.append(t1_obj.storage_key)
 
             t2_obj = None
             if t2_staged is not None:
-                t2_obj = self.storage.commit(t2_staged.staging_key)
+                t2_obj = self.storage.commit(
+                    t2_staged.staging_key,
+                    precomputed_sha256=t2_staged.sha256,
+                    precomputed_size_bytes=t2_staged.size_bytes,
+                )
                 t2_staged = None
                 committed_keys.append(t2_obj.storage_key)
 
-            gt_obj = self.storage.commit(gt_canon_staged.staging_key)
+            gt_obj = self.storage.commit(
+                gt_canon_staged.staging_key,
+                precomputed_sha256=gt_canon_staged.sha256,
+                precomputed_size_bytes=gt_canon_staged.size_bytes,
+            )
             gt_canon_staged = None
             committed_keys.append(gt_obj.storage_key)
 
@@ -560,6 +626,12 @@ class AdminBenchmarkService:
             out = _to_detail(run, admin.username)
             self.db.commit()
             committed_to_db = True
+            if timing_out is not None:
+                now_perf = time.perf_counter()
+                timing_out["validate_parallel"] = validate_parallel_ms
+                timing_out["gt_mask"] = gt_mask_ms
+                timing_out["commit"] = (now_perf - t_commit_start) * 1000.0
+                timing_out["total"] = (now_perf - t_total_start) * 1000.0
             return out
         except Exception:
             if not committed_to_db:
@@ -1151,10 +1223,18 @@ class AdminBenchmarkService:
                     message="Không đủ dung lượng hệ thống để lưu kết quả kiểm định AI.",
                 )
 
-            mask_obj = self.storage.commit(mask_staged.staging_key)
+            mask_obj = self.storage.commit(
+                mask_staged.staging_key,
+                precomputed_sha256=mask_staged.sha256,
+                precomputed_size_bytes=mask_staged.size_bytes,
+            )
             mask_staged = None
             committed_keys.append(mask_obj.storage_key)
-            coverage_obj = self.storage.commit(coverage_staged.staging_key)
+            coverage_obj = self.storage.commit(
+                coverage_staged.staging_key,
+                precomputed_sha256=coverage_staged.sha256,
+                precomputed_size_bytes=coverage_staged.size_bytes,
+            )
             coverage_staged = None
             committed_keys.append(coverage_obj.storage_key)
 

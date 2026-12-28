@@ -291,6 +291,13 @@ def test_benchmark_worker_targeting_isolation_e2e_scoring_and_delete(
         files=_build_valid_upload_files(),
     )
     assert create_resp.status_code == 201, create_resp.text
+    server_timing = create_resp.headers.get("Server-Timing", "")
+    assert (
+        "validate;dur=" in server_timing
+        and "gt_mask;dur=" in server_timing
+        and "commit;dur=" in server_timing
+        and "total;dur=" in server_timing
+    )
     bench = create_resp.json()
     bench_id = bench["id"]
     assert bench["state"] == "queued"

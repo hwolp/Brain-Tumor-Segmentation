@@ -1,13 +1,19 @@
 import {
   API_BASE_URL,
   apiRequest,
-  ensureFreshAccessToken,
-  getAccessToken,
   getSessionEpoch,
-  isNonRefreshable401Code,
-  notifyAuthFailureFromError,
 } from './client';
-import { ApiClientError, parseErrorEnvelope } from './errors';
+import { normalizeErrorCode } from './errors';
+import type {
+  UploadPhase,
+  UploadProgressInfo,
+  UploadTransferStats,
+} from './networkConfig';
+import {
+  needsClientGzipCompression,
+  prepareNiftiForUpload,
+} from './niftiUploadPrep';
+import { uploadMultipartWithProgress } from './uploadTransport';
 import {
   fixtureCreateCase,
   fixtureCreatePatient,
@@ -181,20 +187,24 @@ export async function deleteCase(
 }
 
 export interface UploadCaseVolumeOptions {
-  onProgress?: (loaded: number, total: number) => void;
+  onProgress?: (loaded: number, total: number, info?: UploadProgressInfo) => void;
   onValidatingPhase?: () => void;
+  onPhaseChange?: (phase: UploadPhase, info?: Partial<UploadProgressInfo>) => void;
+  onTransferStats?: (stats: UploadTransferStats) => void;
+  maxRetries?: number;
+  skipCompression?: boolean;
   signal?: AbortSignal;
   fixtureMode?: boolean;
 }
 
-export async function uploadCaseVolume(
+export function uploadCaseVolume(
   caseId: string,
   modality: VolumeModality,
   file: File,
   options: UploadCaseVolumeOptions = {},
 ): Promise<VolumeDto> {
   if (options.signal?.aborted) {
-    throw new DOMException('Đã hủy tải lên.', 'AbortError');
+    return Promise.reject(new DOMException('Đã hủy tải lên.', 'AbortError'));
   }
 
   const requestEpoch = getSessionEpoch();
@@ -207,214 +217,98 @@ export async function uploadCaseVolume(
   if (options.fixtureMode) {
     options.onProgress?.(file.size, file.size);
     options.onValidatingPhase?.();
-    const res = await fixtureUploadCaseVolume(caseId, modality, file);
-    if (requestEpoch !== getSessionEpoch()) {
-      throw createSessionChangedAbortError();
-    }
-    return res;
+    return Promise.resolve(fixtureUploadCaseVolume(caseId, modality, file)).then((res) => {
+      if (requestEpoch !== getSessionEpoch()) {
+        throw createSessionChangedAbortError();
+      }
+      return res;
+    });
   }
 
-  let token = getAccessToken();
-  if (!token) {
-    token = await ensureFreshAccessToken(null);
+  const url = `${API_BASE_URL}/cases/${encodeURIComponent(caseId)}/volumes`;
+
+  const reconcileModalityExists = async (
+    apiError: { code: string },
+  ): Promise<VolumeDto | null> => {
+    if (normalizeErrorCode(apiError.code) !== 'modality_exists') {
+      return null;
+    }
+    const existing = await apiRequest<VolumeDto[]>(url, {
+      method: 'GET',
+      signal: options.signal,
+    });
+    return existing.find((vol) => vol.modality === modality) ?? null;
+  };
+
+  const startPreparedUpload = (
+    preparedFile: File,
+    originalBytes: number,
+    wireBytes: number,
+    compressed: boolean,
+    compressionMs: number,
+  ): Promise<VolumeDto> => {
+    return uploadMultipartWithProgress<VolumeDto>({
+      url,
+      buildFormData: () => {
+        const formData = new FormData();
+        formData.append('modality', modality);
+        formData.append('file', preparedFile);
+        return formData;
+      },
+      originalBytes,
+      wireBytes,
+      compressed,
+      compressionMs,
+      signal: options.signal,
+      maxRetries: options.maxRetries,
+      onProgress: (loaded, total, info) => {
+        options.onProgress?.(loaded, total, info);
+      },
+      onValidatingPhase: options.onValidatingPhase,
+      onPhaseChange: options.onPhaseChange,
+      reconcileConflict: reconcileModalityExists,
+    }).then(({ data, stats }) => {
+      options.onTransferStats?.(stats);
+      return data;
+    });
+  };
+
+  // Preserve synchronous XHR creation/send when compression is not needed.
+  if (options.skipCompression || !needsClientGzipCompression(file)) {
+    return startPreparedUpload(file, file.size, file.size, false, 0);
+  }
+
+  options.onPhaseChange?.('compressing', {
+    originalBytes: file.size,
+    wireBytes: file.size,
+    loadedBytes: 0,
+    totalBytes: file.size,
+    progressPercent: 0,
+  });
+
+  return prepareNiftiForUpload(file, { signal: options.signal }).then((prep) => {
     if (requestEpoch !== getSessionEpoch()) {
       throw createSessionChangedAbortError();
     }
     if (options.signal?.aborted) {
       throw new DOMException('Đã hủy tải lên.', 'AbortError');
     }
-  }
-
-  const handleUploadAuthFailure = async (
-    apiError: ApiClientError,
-  ): Promise<void> => {
-    if (apiError.status !== 401 && apiError.status !== 403) {
-      return;
-    }
-    const handled = await notifyAuthFailureFromError(apiError);
-    if (
-      !handled &&
-      apiError.status === 401 &&
-      !isNonRefreshable401Code(apiError.code)
-    ) {
-      await ensureFreshAccessToken(token);
-    }
-  };
-
-  const url = `${API_BASE_URL}/cases/${encodeURIComponent(caseId)}/volumes`;
-  const formData = new FormData();
-  formData.append('modality', modality);
-  formData.append('file', file);
-
-  if (typeof XMLHttpRequest === 'undefined') {
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: formData,
-      credentials: 'include',
-      signal: options.signal,
+    options.onPhaseChange?.('uploading', {
+      originalBytes: prep.originalBytes,
+      wireBytes: prep.wireBytes,
+      compressed: prep.compressed,
+      compressionMs: prep.compressionMs,
+      loadedBytes: 0,
+      totalBytes: prep.wireBytes,
+      progressPercent: 0,
     });
-    if (requestEpoch !== getSessionEpoch()) {
-      throw createSessionChangedAbortError();
-    }
-    options.onProgress?.(file.size, file.size);
-    options.onValidatingPhase?.();
-    const text = await response.text();
-    if (requestEpoch !== getSessionEpoch()) {
-      throw createSessionChangedAbortError();
-    }
-    let parsed: unknown = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = null;
-      }
-    }
-    if (!response.ok) {
-      const apiError = parseErrorEnvelope(
-        parsed,
-        response.status,
-        response.headers.get('X-Request-ID'),
-        response.headers.get('Retry-After'),
-      );
-      await handleUploadAuthFailure(apiError);
-      if (requestEpoch !== getSessionEpoch() && getAccessToken() !== null) {
-        throw createSessionChangedAbortError();
-      }
-      throw apiError;
-    }
-    return parsed as VolumeDto;
-  }
-
-  return new Promise<VolumeDto>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    let settled = false;
-
-    const cleanupAbort = () => {
-      if (options.signal) {
-        options.signal.removeEventListener('abort', handleAbortSignal);
-      }
-    };
-
-    const handleAbortSignal = () => {
-      if (!settled) {
-        xhr.abort();
-      }
-    };
-
-    if (options.signal) {
-      options.signal.addEventListener('abort', handleAbortSignal, {
-        once: true,
-      });
-    }
-
-    xhr.open('POST', url, true);
-    xhr.withCredentials = true;
-    xhr.setRequestHeader('Accept', 'application/json');
-    if (token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    }
-
-    if (xhr.upload) {
-      xhr.upload.onprogress = (event: ProgressEvent) => {
-        if (requestEpoch !== getSessionEpoch()) {
-          return;
-        }
-        const total = event.lengthComputable && event.total > 0 ? event.total : file.size;
-        const loaded = Math.min(event.loaded, total);
-        options.onProgress?.(loaded, total);
-        if (total > 0 && loaded >= total) {
-          options.onValidatingPhase?.();
-        }
-      };
-      xhr.upload.onload = () => {
-        if (requestEpoch !== getSessionEpoch()) {
-          return;
-        }
-        options.onProgress?.(file.size, file.size);
-        options.onValidatingPhase?.();
-      };
-    }
-
-    xhr.onabort = () => {
-      if (settled) return;
-      settled = true;
-      cleanupAbort();
-      reject(new DOMException('Đã hủy tải lên.', 'AbortError'));
-    };
-
-    xhr.onerror = () => {
-      if (settled) return;
-      settled = true;
-      cleanupAbort();
-      if (requestEpoch !== getSessionEpoch()) {
-        reject(createSessionChangedAbortError());
-        return;
-      }
-      reject(
-        new ApiClientError({
-          status: 0,
-          code: 'network_error',
-          isNetworkError: true,
-        }),
-      );
-    };
-
-    xhr.onload = () => {
-      if (settled) return;
-      settled = true;
-      cleanupAbort();
-
-      if (requestEpoch !== getSessionEpoch()) {
-        reject(createSessionChangedAbortError());
-        return;
-      }
-
-      const headerRequestId = xhr.getResponseHeader('X-Request-ID');
-      const retryAfterHeader = xhr.getResponseHeader('Retry-After');
-      let parsedBody: unknown = null;
-      if (xhr.responseText) {
-        try {
-          parsedBody = JSON.parse(xhr.responseText);
-        } catch {
-          parsedBody = null;
-        }
-      }
-
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(parsedBody as VolumeDto);
-        return;
-      }
-
-      const apiError = parseErrorEnvelope(
-        parsedBody,
-        xhr.status,
-        headerRequestId,
-        retryAfterHeader,
-      );
-
-      void (async () => {
-        try {
-          await handleUploadAuthFailure(apiError);
-        } catch {
-          // Bỏ qua lỗi phụ khi đồng bộ phiên để trả đúng lỗi gốc hoặc AbortError
-        }
-        if (requestEpoch !== getSessionEpoch() && getAccessToken() !== null) {
-          reject(createSessionChangedAbortError());
-          return;
-        }
-        reject(apiError);
-      })();
-    };
-
-    xhr.send(formData);
+    return startPreparedUpload(
+      prep.file,
+      prep.originalBytes,
+      prep.wireBytes,
+      prep.compressed,
+      prep.compressionMs,
+    );
   });
 }
 

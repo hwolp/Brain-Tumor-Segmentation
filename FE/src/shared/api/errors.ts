@@ -101,7 +101,7 @@ const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
   unsupported_geometry:
     'Hình học khối ảnh không đáp ứng yêu cầu v1 của hệ thống.',
   geometry_mismatch:
-    'Hai xung FLAIR và T1ce không khớp kích thước, spacing hoặc hệ tọa độ affine.',
+    'Các xung MRI không khớp kích thước, spacing hoặc hệ tọa độ affine.',
   storage_quota_exceeded:
     'Dung lượng lưu trữ đã vượt quá hạn mức cho phép.',
   payload_too_large: 'Dung lượng tệp vượt quá giới hạn cho phép (tối đa 100 MiB).',
@@ -114,6 +114,10 @@ const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
   not_accepting_jobs: 'Hệ thống hiện tạm ngừng nhận tác vụ phân đoạn mới.',
   network_error:
     'Không thể kết nối tới máy chủ API. Vui lòng kiểm tra kết nối mạng hoặc dịch vụ cục bộ.',
+  request_timeout:
+    'Yêu cầu quá thời gian chờ phản hồi từ máy chủ. Vui lòng kiểm tra kết nối mạng và thử lại.',
+  upload_stalled:
+    'Kết nối tải tệp bị đứng tiến độ hoặc gián đoạn quá lâu. Vui lòng thử lại.',
   internal_error: 'Máy chủ gặp sự cố xử lý nội bộ. Vui lòng thử lại sau.',
 };
 

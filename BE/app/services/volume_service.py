@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ntpath
 import posixpath
+import time
 import uuid
 from datetime import UTC, datetime
 
@@ -233,7 +234,9 @@ class VolumeService:
         file: UploadFile,
         request_id: str,
         ip_address: str,
+        timing_out: dict[str, float] | None = None,
     ) -> VolumeOut:
+        t_total_start = time.perf_counter()
         case = self.cases.get_active_for_owner(case_id, doctor_id)
         if case is None:
             raise AppError(
@@ -323,7 +326,12 @@ class VolumeService:
                     message="Dung lượng lưu trữ toàn hệ thống đã đạt giới hạn.",
                 )
 
-            stored_obj = self.storage.commit(staging_key)
+            t_commit_start = time.perf_counter()
+            stored_obj = self.storage.commit(
+                staging_key,
+                precomputed_sha256=validated.sha256,
+                precomputed_size_bytes=validated.size_bytes,
+            )
             committed_key = stored_obj.storage_key
 
             safe_orig_name = _sanitize_upload_filename(file.filename)
@@ -392,6 +400,12 @@ class VolumeService:
             result_out = self._to_volume_out(volume, filename=safe_orig_name)
             self.db.commit()
             committed_to_db = True
+            if timing_out is not None:
+                now_perf = time.perf_counter()
+                timing_out["stage"] = validated.stage_ms
+                timing_out["validate"] = validated.validate_ms
+                timing_out["commit"] = (now_perf - t_commit_start) * 1000.0
+                timing_out["total"] = (now_perf - t_total_start) * 1000.0
             return result_out
         except Exception:
             if not committed_to_db:

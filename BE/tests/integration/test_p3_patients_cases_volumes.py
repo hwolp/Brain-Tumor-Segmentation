@@ -213,6 +213,12 @@ def test_qa_acl_01_02_patient_case_volume_and_file_ownership_isolation(
         files={"file": ("../../evil\r\n_flair.nii.gz", gz_bytes, "application/gzip")},
     )
     assert r_vol_a.status_code == 201, r_vol_a.text
+    server_timing = r_vol_a.headers.get("Server-Timing", "")
+    assert (
+        "stage;dur=" in server_timing
+        and "validate;dur=" in server_timing
+        and "total;dur=" in server_timing
+    )
     file_a_id = r_vol_a.json()["file_id"]
     vol_a_id = r_vol_a.json()["id"]
     assert "storage_key" not in r_vol_a.json()
@@ -1461,4 +1467,68 @@ def test_case_endpoints_expose_synced_owner_patient_code(
     )
     assert r_get_case_after.status_code == 200, r_get_case_after.text
     assert r_get_case_after.json()["patient_code"] == "BN-SYNC-02"
+
+
+def test_concurrent_four_modality_upload_succeeds_and_reports_server_timing(
+    p3_client: TestClient,
+    p3_db_session: Session,
+) -> None:
+    _seed_user(p3_db_session, username="doc_conc", display_name="Doctor Conc")
+    tok = _login(p3_client, "doc_conc")
+    r_pat = p3_client.post(
+        "/api/v1/patients",
+        headers=_auth_header(tok),
+        json={
+            "patient_code": "BN-CONC-01",
+            "full_name": "Concurrent Test",
+            "birth_year": 1985,
+            "sex": "male",
+        },
+    )
+    assert r_pat.status_code == 201, r_pat.text
+    pat_id = r_pat.json()["id"]
+
+    today_vn = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date().isoformat()
+    r_case = p3_client.post(
+        f"/api/v1/patients/{pat_id}/cases",
+        headers={**_auth_header(tok), "Idempotency-Key": str(uuid.uuid4())},
+        json={"study_date": today_vn, "notes": "Concurrent 4-MRI"},
+    )
+    assert r_case.status_code == 201, r_case.text
+    case_id = r_case.json()["id"]
+
+    payload_by_mod = {
+        mod: _make_nifti_gz_bytes((240, 240, 155), dtype=np.int16)
+        for mod in ("flair", "t1ce", "t1", "t2")
+    }
+    barrier = Barrier(4)
+
+    def _upload(mod: str) -> tuple[str, int, str]:
+        barrier.wait(timeout=10)
+        resp = p3_client.post(
+            f"/api/v1/cases/{case_id}/volumes",
+            headers=_auth_header(tok),
+            data={"modality": mod},
+            files={"file": (f"conc_{mod}.nii.gz", payload_by_mod[mod], "application/gzip")},
+        )
+        return mod, resp.status_code, resp.headers.get("Server-Timing", "")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(_upload, ("flair", "t1ce", "t1", "t2")))
+
+    for mod, status_code, st_header in outcomes:
+        assert status_code == 201, f"{mod} failed with {status_code}"
+        assert (
+            "stage;dur=" in st_header
+            and "validate;dur=" in st_header
+            and "total;dur=" in st_header
+        )
+
+    r_vols = p3_client.get(f"/api/v1/cases/{case_id}/volumes", headers=_auth_header(tok))
+    assert r_vols.status_code == 200
+    assert {v["modality"] for v in r_vols.json()} == {"flair", "t1ce", "t1", "t2"}
+    r_case_final = p3_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok))
+    assert r_case_final.status_code == 200
+    assert r_case_final.json()["readiness"] == "ready"
+
 

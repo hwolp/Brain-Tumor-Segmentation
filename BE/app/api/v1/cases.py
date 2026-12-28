@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 
 from app.dependencies import (
     ClientIpDep,
@@ -129,6 +129,7 @@ async def upload_case_volume(
     case_id: uuid.UUID,
     modality: Annotated[VolumeModality, Form()],
     file: Annotated[UploadFile, File()],
+    response: Response,
     doctor: DoctorUserDep,
     db: DbSessionDep,
     storage: StorageDep,
@@ -137,14 +138,23 @@ async def upload_case_volume(
     client_ip: ClientIpDep,
 ) -> VolumeOut:
     """Upload, validate, and commit a 3D NIfTI MRI volume for a case."""
-    return await VolumeService(db, storage, settings).upload_volume(
+    timings: dict[str, float] = {}
+    result = await VolumeService(db, storage, settings).upload_volume(
         doctor_id=doctor.id,
         case_id=case_id,
         modality=modality,
         file=file,
         request_id=request_id,
         ip_address=client_ip,
+        timing_out=timings,
     )
+    response.headers["Server-Timing"] = (
+        f"stage;dur={timings.get('stage', 0.0):.1f}, "
+        f"validate;dur={timings.get('validate', 0.0):.1f}, "
+        f"commit;dur={timings.get('commit', 0.0):.1f}, "
+        f"total;dur={timings.get('total', 0.0):.1f}"
+    )
+    return result
 
 
 @router.delete("/{case_id}/volumes/{volume_id}", status_code=status.HTTP_202_ACCEPTED)

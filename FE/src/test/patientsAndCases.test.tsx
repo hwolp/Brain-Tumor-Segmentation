@@ -1135,7 +1135,7 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     ).toBeInTheDocument();
   });
 
-  it('uploads FLAIR and T1ce sequentially without getting stuck in queued state, and hides cached case data on 404/403 refetch', async () => {
+  it('uploads FLAIR and T1ce concurrently, isolates cancel to a single slot, and hides cached case data on 404/403 refetch', async () => {
     const xhrMock = installMockXhr();
 
     let shouldReturn404 = false;
@@ -1191,7 +1191,7 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     const flairFile = new File(['flair-bytes'], 'seq_flair.nii.gz');
     const t1ceFile = new File(['t1ce-bytes'], 'seq_t1ce.nii.gz');
 
-    // Select FLAIR and T1ce back-to-back simultaneously
+    // Select FLAIR and T1ce back-to-back simultaneously -> both launch concurrently!
     fireEvent.change(within(flairSlot).getByLabelText(/Chọn tệp Xung FLAIR/i), {
       target: { files: [flairFile] },
     });
@@ -1199,13 +1199,22 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
       target: { files: [t1ceFile] },
     });
 
-    // Only FLAIR starts XHR #1; T1ce waits in queue
     await waitFor(() => {
-      expect(xhrMock.instances).toHaveLength(1);
+      expect(xhrMock.instances).toHaveLength(2);
     });
-    expect(
-      await within(t1ceSlot).findByText(/Đang chờ hàng đợi/i),
-    ).toBeInTheDocument();
+
+    // Cancelling T1ce does NOT abort FLAIR
+    fireEvent.click(within(t1ceSlot).getByRole('button', { name: /Hủy tải lên/i }));
+    expect(xhrMock.instances[1]!.aborted).toBe(true);
+    expect(xhrMock.instances[0]!.aborted).toBe(false);
+
+    // Re-select T1ce so both finish
+    fireEvent.change(await within(t1ceSlot).findByLabelText(/Chọn tệp Xung T1ce/i), {
+      target: { files: [t1ceFile] },
+    });
+    await waitFor(() => {
+      expect(xhrMock.instances).toHaveLength(3);
+    });
 
     const flairVol: VolumeDto = {
       id: 'v-flair',
@@ -1221,18 +1230,6 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
       size_bytes: 1024,
       sha256: 'sha1',
     };
-    volumes = [flairVol];
-    caseState = { ...caseState, reference_volume_id: flairVol.id };
-
-    // Complete FLAIR XHR -> T1ce MUST automatically dequeue and start XHR #2 immediately!
-    act(() => {
-      xhrMock.instances[0]!.emitSuccess(flairVol, 201);
-    });
-
-    await waitFor(() => {
-      expect(xhrMock.instances).toHaveLength(2);
-    });
-
     const t1ceVol: VolumeDto = {
       id: 'v-t1ce',
       case_id: 'case-seq-1',
@@ -1250,17 +1247,22 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     volumes = [flairVol, t1ceVol];
     caseState = {
       ...caseState,
+      reference_volume_id: flairVol.id,
       readiness: 'ready',
       can_run_inference: true,
       blocking_reasons: [],
     };
 
-    act(() => {
-      xhrMock.instances[1]!.emitSuccess(t1ceVol, 201);
+    await act(async () => {
+      xhrMock.instances[0]!.emitSuccess(flairVol, 201);
+      xhrMock.instances[2]!.emitSuccess(t1ceVol, 201);
     });
 
-    expect(await within(flairSlot).findByText('seq_flair.nii.gz')).toBeInTheDocument();
-    expect(await within(t1ceSlot).findByText('seq_t1ce.nii.gz')).toBeInTheDocument();
+    await within(flairSlot).findByText('Hợp lệ');
+    await within(t1ceSlot).findByText('Hợp lệ');
+
+    expect(within(flairSlot).getByText('seq_flair.nii.gz')).toBeInTheDocument();
+    expect(within(t1ceSlot).getByText('seq_t1ce.nii.gz')).toBeInTheDocument();
 
     // Now simulate case deleted/revoked on server -> refetch returns 404 -> ErrorState immediately replaces cached data!
     shouldReturn404 = true;
@@ -1646,7 +1648,7 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     });
   });
 
-  it('renders all 4 MRI upload slots (FLAIR, T1ce, T1, T2) and uploads T1/T2 sequentially', async () => {
+  it('renders all 4 MRI upload slots (FLAIR, T1ce, T1, T2) and uploads a 4-file BraTS batch concurrently', async () => {
     const xhrMock = installMockXhr();
 
     let caseState: CaseDto = {
@@ -1700,74 +1702,77 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
       await screen.findByRole('heading', { name: 'Ca chụp ngày 15/05/2026' }),
     ).toBeInTheDocument();
 
+    const flairSlot = screen.getByTestId('volume-slot-flair');
+    const t1ceSlot = screen.getByTestId('volume-slot-t1ce');
     const t1Slot = screen.getByTestId('volume-slot-t1');
     const t2Slot = screen.getByTestId('volume-slot-t2');
-    expect(screen.getByTestId('volume-slot-flair')).toBeInTheDocument();
-    expect(screen.getByTestId('volume-slot-t1ce')).toBeInTheDocument();
 
-    const t1File = new File(['t1-bytes'], 'patient_t1.nii.gz');
-    const t2File = new File(['t2-bytes'], 'patient_t2.nii.gz');
-
-    fireEvent.change(within(t1Slot).getByLabelText(/Chọn tệp Xung T1/i), {
-      target: { files: [t1File] },
+    const batchInput = screen.getByLabelText(/Chọn nhanh bộ 4 tệp BraTS2020/i);
+    fireEvent.change(batchInput, {
+      target: {
+        files: [
+          new File(['f'], 'BraTS20_Training_001_flair.nii.gz'),
+          new File(['c'], 'BraTS20_Training_001_t1ce.nii.gz'),
+          new File(['1'], 'BraTS20_Training_001_t1.nii.gz'),
+          new File(['2'], 'BraTS20_Training_001_t2.nii.gz'),
+        ],
+      },
     });
-    fireEvent.change(within(t2Slot).getByLabelText(/Chọn tệp Xung T2/i), {
-      target: { files: [t2File] },
-    });
 
+    // All 4 modalities launch concurrently!
     await waitFor(() => {
-      expect(xhrMock.instances).toHaveLength(1);
+      expect(xhrMock.instances).toHaveLength(4);
     });
+
+    const makeVol = (mod: 'flair' | 't1ce' | 't1' | 't2'): VolumeDto => ({
+      id: `v-${mod}`,
+      case_id: 'case-4mri-1',
+      modality: mod,
+      file_id: `f-${mod}`,
+      filename: `BraTS20_Training_001_${mod}.nii.gz`,
+      validation_status: 'valid',
+      shape: [240, 240, 155],
+      spacing_mm: [1, 1, 1],
+      affine: null,
+      orientation: 'RAS',
+      size_bytes: 1024,
+      sha256: `sha-${mod}`,
+    });
+
+    const vols = [makeVol('flair'), makeVol('t1ce'), makeVol('t1'), makeVol('t2')];
+    volumes = vols;
+    caseState = {
+      ...caseState,
+      reference_volume_id: 'v-flair',
+      readiness: 'ready',
+      can_run_inference: true,
+      blocking_reasons: [],
+    };
+
+    await act(async () => {
+      xhrMock.instances.forEach((inst, i) => {
+        inst.emitSuccess(vols[i]!, 201);
+      });
+    });
+
+    await within(flairSlot).findByText('Hợp lệ');
+    await within(t1ceSlot).findByText('Hợp lệ');
+    await within(t1Slot).findByText('Hợp lệ');
+    await within(t2Slot).findByText('Hợp lệ');
+
     expect(
-      await within(t2Slot).findByText(/Đang chờ hàng đợi/i),
+      within(flairSlot).getByText('BraTS20_Training_001_flair.nii.gz'),
+    ).toBeInTheDocument();
+    expect(
+      within(t1ceSlot).getByText('BraTS20_Training_001_t1ce.nii.gz'),
+    ).toBeInTheDocument();
+    expect(
+      within(t1Slot).getByText('BraTS20_Training_001_t1.nii.gz'),
+    ).toBeInTheDocument();
+    expect(
+      within(t2Slot).getByText('BraTS20_Training_001_t2.nii.gz'),
     ).toBeInTheDocument();
 
-    const t1Vol: VolumeDto = {
-      id: 'v-t1',
-      case_id: 'case-4mri-1',
-      modality: 't1',
-      file_id: 'f-t1',
-      filename: 'patient_t1.nii.gz',
-      validation_status: 'valid',
-      shape: [240, 240, 155],
-      spacing_mm: [1, 1, 1],
-      affine: null,
-      orientation: 'RAS',
-      size_bytes: 1024,
-      sha256: 'sha-t1',
-    };
-    volumes = [t1Vol];
-    caseState = { ...caseState, reference_volume_id: t1Vol.id };
-
-    act(() => {
-      xhrMock.instances[0]!.emitSuccess(t1Vol, 201);
-    });
-
-    await waitFor(() => {
-      expect(xhrMock.instances).toHaveLength(2);
-    });
-
-    const t2Vol: VolumeDto = {
-      id: 'v-t2',
-      case_id: 'case-4mri-1',
-      modality: 't2',
-      file_id: 'f-t2',
-      filename: 'patient_t2.nii.gz',
-      validation_status: 'valid',
-      shape: [240, 240, 155],
-      spacing_mm: [1, 1, 1],
-      affine: null,
-      orientation: 'RAS',
-      size_bytes: 1024,
-      sha256: 'sha-t2',
-    };
-    volumes = [t1Vol, t2Vol];
-
-    act(() => {
-      xhrMock.instances[1]!.emitSuccess(t2Vol, 201);
-    });
-
-    expect(await within(t1Slot).findByText('patient_t1.nii.gz')).toBeInTheDocument();
-    expect(await within(t2Slot).findByText('patient_t2.nii.gz')).toBeInTheDocument();
+    xhrMock.restore();
   });
 });

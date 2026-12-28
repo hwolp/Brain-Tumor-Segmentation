@@ -13,7 +13,7 @@ from app.dependencies import DbSessionDep, DoctorUserDep, StorageDep, require_do
 from app.repositories.file_repo import FileRepository
 from app.schemas.error import ErrorResponse
 
-_STREAM_CHUNK_SIZE = 65536
+_STREAM_CHUNK_SIZE = 524288
 
 router = APIRouter(
     prefix="/api/v1/files",

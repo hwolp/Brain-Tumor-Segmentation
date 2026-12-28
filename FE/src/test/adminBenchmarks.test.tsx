@@ -196,4 +196,41 @@ describe('AdminBenchmarksPage & Route Guard', () => {
       await screen.findByRole('heading', { name: 'BraTS_002 V2 4-MRI' }),
     ).toBeInTheDocument();
   });
+
+  it('auto-matches a 5-file BraTS2020 batch selection and fills benchmark title automatically', async () => {
+    const user = userEvent.setup();
+    renderBenchmarks();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('option', { name: /worker-local-01/i }),
+      ).toBeInTheDocument();
+    });
+
+    const quickInput = screen.getByLabelText(
+      /Chọn nhanh bộ 5 tệp kiểm định BraTS2020/i,
+    ) as HTMLInputElement;
+    const files = [
+      new File(['f'], 'BraTS20_Training_042_flair.nii.gz'),
+      new File(['c'], 'BraTS20_Training_042_t1ce.nii.gz'),
+      new File(['1'], 'BraTS20_Training_042_t1.nii.gz'),
+      new File(['2'], 'BraTS20_Training_042_t2.nii.gz'),
+      new File(['s'], 'BraTS20_Training_042_seg.nii.gz'),
+    ];
+    await user.upload(quickInput, files);
+
+    expect(screen.getByLabelText(/Tên bài kiểm định/i)).toHaveValue(
+      'BraTS20_Training_042',
+    );
+    const submitBtn = screen.getByRole('button', { name: /Chạy kiểm định AI/i });
+    await waitFor(() => {
+      expect(submitBtn).toBeEnabled();
+    });
+    expect(
+      screen.getByText(/Đã chọn: BraTS20_Training_042_flair\.nii\.gz/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Đã chọn: BraTS20_Training_042_seg\.nii\.gz/i),
+    ).toBeInTheDocument();
+  });
 });

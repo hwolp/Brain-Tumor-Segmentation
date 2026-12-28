@@ -6,6 +6,11 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
+import {
+  formatBytesMiB,
+  formatTransferSpeed,
+  type UploadPhase,
+} from '@/shared/api/networkConfig';
 import type { VolumeDto, VolumeModality } from '@/shared/api/types';
 import { cn } from '@/shared/lib/cn';
 import { Alert, Button, StatusBadge } from '@/shared/ui';
@@ -21,7 +26,13 @@ export type SlotUploadState =
       progressPercent: number;
       loadedBytes: number;
       totalBytes: number;
-      phase: 'uploading' | 'validating';
+      phase: UploadPhase;
+      originalBytes?: number;
+      wireBytes?: number;
+      compressed?: boolean;
+      speedBytesPerSec?: number;
+      attempt?: number;
+      maxAttempts?: number;
     }
   | {
       status: 'error';
@@ -113,9 +124,13 @@ export function VolumeUploadSlot({
             label={
               uploadState.phase === 'validating'
                 ? 'Đang kiểm tra ảnh...'
-                : 'Đang tải lên'
+                : uploadState.phase === 'compressing'
+                  ? 'Đang nén gzip...'
+                  : uploadState.phase === 'retrying'
+                    ? 'Đang thử lại...'
+                    : 'Đang tải lên'
             }
-            tone="info"
+            tone={uploadState.phase === 'retrying' ? 'warning' : 'info'}
           />
         ) : uploadState.status === 'queued' ? (
           <StatusBadge label="Đang chờ hàng đợi" tone="neutral" />
@@ -265,7 +280,11 @@ export function VolumeUploadSlot({
                 <span className="shrink-0 font-mono font-medium tabular-nums text-[var(--action-primary)]">
                   {uploadState.phase === 'validating'
                     ? 'Đang kiểm tra ảnh...'
-                    : `${uploadState.progressPercent}%`}
+                    : uploadState.phase === 'compressing'
+                      ? 'Đang nén gzip...'
+                      : uploadState.phase === 'retrying'
+                        ? `Thử lại ${uploadState.attempt ?? 2}/${uploadState.maxAttempts ?? 3}`
+                        : `${uploadState.progressPercent}%`}
                 </span>
               </div>
               <div
@@ -276,7 +295,9 @@ export function VolumeUploadSlot({
                 aria-valuenow={
                   uploadState.phase === 'validating'
                     ? 100
-                    : uploadState.progressPercent
+                    : uploadState.phase === 'compressing'
+                      ? 0
+                      : uploadState.progressPercent
                 }
                 className="h-2 w-full overflow-hidden rounded-md bg-[var(--bg-surface)]"
               >
@@ -285,23 +306,46 @@ export function VolumeUploadSlot({
                     'h-full w-full origin-left rounded-md transition-transform duration-200 ease-[var(--ease-out)]',
                     uploadState.phase === 'validating'
                       ? 'bg-[var(--status-info)]'
-                      : 'bg-[var(--action-primary)]',
+                      : uploadState.phase === 'retrying'
+                        ? 'bg-[var(--status-warning)]'
+                        : 'bg-[var(--action-primary)]',
+                    uploadState.phase === 'compressing' && 'animate-pulse',
                   )}
                   style={{
                     transform: `scaleX(${
                       uploadState.phase === 'validating'
                         ? 1
-                        : Math.min(1, Math.max(0, uploadState.progressPercent / 100))
+                        : uploadState.phase === 'compressing'
+                          ? 0.25
+                          : Math.min(1, Math.max(0, uploadState.progressPercent / 100))
                     })`,
                   }}
                 />
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-[var(--text-secondary)] tabular-nums">
-                  {uploadState.phase === 'validating'
-                    ? 'Đang kiểm tra ảnh NIfTI trên máy chủ...'
-                    : `${(uploadState.loadedBytes / (1024 * 1024)).toFixed(2)} / ${(uploadState.totalBytes / (1024 * 1024)).toFixed(2)} MiB`}
-                </span>
+                <div className="flex flex-col gap-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
+                  <span>
+                    {uploadState.phase === 'validating'
+                      ? 'Đang kiểm tra ảnh NIfTI trên máy chủ...'
+                      : uploadState.phase === 'compressing'
+                        ? `Đang nén gzip trước khi gửi (${formatBytesMiB(uploadState.originalBytes ?? uploadState.totalBytes)})...`
+                        : uploadState.phase === 'retrying'
+                          ? `Mạng tạm gián đoạn, thử lại lần ${uploadState.attempt ?? 2}/${uploadState.maxAttempts ?? 3}...`
+                          : `${formatBytesMiB(uploadState.loadedBytes)} / ${formatBytesMiB(uploadState.totalBytes)}${
+                              uploadState.speedBytesPerSec && uploadState.speedBytesPerSec > 0
+                                ? ` · ${formatTransferSpeed(uploadState.speedBytesPerSec)}`
+                                : ''
+                            }`}
+                  </span>
+                  {uploadState.compressed &&
+                    uploadState.originalBytes &&
+                    uploadState.wireBytes && (
+                      <span className="font-mono text-[11px] text-[var(--color-accent)]">
+                        Nén {formatBytesMiB(uploadState.originalBytes)} →{' '}
+                        {formatBytesMiB(uploadState.wireBytes)}
+                      </span>
+                    )}
+                </div>
                 <Button
                   type="button"
                   variant="outline"

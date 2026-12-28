@@ -69,6 +69,8 @@ _SPATIAL_UNIT_SCALE_TO_MM: dict[str, float] = {
     "unknown": 1.0,
 }
 _VALID_MASK_LABELS = (0, 1, 2, 4)
+_VALID_UINT8_LUT = np.zeros(256, dtype=bool)
+_VALID_UINT8_LUT[list(_VALID_MASK_LABELS)] = True
 _DEFAULT_MANIFEST_PATH = Path(__file__).resolve().parents[2] / "worker" / "manifest.json"
 _DEFAULT_BRATS_LABELS: dict[str, str] = {
     "0": "background",
@@ -76,6 +78,25 @@ _DEFAULT_BRATS_LABELS: dict[str, str] = {
     "2": "ED",
     "4": "ET",
 }
+
+
+class _HashingFileWriter:
+    """Thin write-through wrapper computing SHA-256 and byte count during gzip serialization."""
+
+    def __init__(self, handle: Any) -> None:
+        self._handle = handle
+        self.digest = hashlib.sha256()
+        self.size_bytes = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        view = data if isinstance(data, (bytes, bytearray)) else memoryview(data).tobytes()
+        written = self._handle.write(view)
+        self.digest.update(view)
+        self.size_bytes += len(view)
+        return written
+
+    def flush(self) -> None:
+        self._handle.flush()
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,21 +409,41 @@ def validate_and_canonicalize_mask(
                                         message="Mask chỉ chấp nhận nhãn số nguyên {0, 1, 2, 4}.",
                                     )
 
-                            slab_int = slab.astype(np.int64, copy=False)
-                            if not np.isin(slab_int, _VALID_MASK_LABELS).all():
-                                raise AppError(
-                                    status_code=422,
-                                    code="invalid_mask_labels",
-                                    message="Mask chứa nhãn ngoài tập hợp hợp lệ {0, 1, 2, 4}.",
+                            if slab.dtype == np.uint8:
+                                if not _VALID_UINT8_LUT[slab].all():
+                                    raise AppError(
+                                        status_code=422,
+                                        code="invalid_mask_labels",
+                                        message="Mask chứa nhãn ngoài tập hợp hợp lệ {0, 1, 2, 4}.",
+                                    )
+                                bins = np.bincount(slab.ravel(), minlength=5)
+                                count_1 += int(bins[1])
+                                count_2 += int(bins[2])
+                                count_4 += int(bins[4])
+                                canonical_arr[x0:x1, y0:y1, z0:z1] = slab
+                                del slab, bins
+                            else:
+                                slab_int = slab.astype(np.int64, copy=False)
+                                valid_mask = (
+                                    (slab_int == 0)
+                                    | (slab_int == 1)
+                                    | (slab_int == 2)
+                                    | (slab_int == 4)
                                 )
+                                if not valid_mask.all():
+                                    raise AppError(
+                                        status_code=422,
+                                        code="invalid_mask_labels",
+                                        message="Mask chứa nhãn ngoài tập hợp hợp lệ {0, 1, 2, 4}.",
+                                    )
 
-                            count_1 += int(np.count_nonzero(slab_int == 1))
-                            count_2 += int(np.count_nonzero(slab_int == 2))
-                            count_4 += int(np.count_nonzero(slab_int == 4))
-                            canonical_arr[x0:x1, y0:y1, z0:z1] = slab_int.astype(
-                                np.uint8, copy=False
-                            )
-                            del slab, slab_int
+                                count_1 += int(np.count_nonzero(slab_int == 1))
+                                count_2 += int(np.count_nonzero(slab_int == 2))
+                                count_4 += int(np.count_nonzero(slab_int == 4))
+                                canonical_arr[x0:x1, y0:y1, z0:z1] = slab_int.astype(
+                                    np.uint8, copy=False
+                                )
+                                del slab, slab_int, valid_mask
             finally:
                 img.uncache()
 
@@ -435,22 +476,21 @@ def validate_and_canonicalize_mask(
         out_path = Path(out_name)
         try:
             with open(out_path, "wb") as f_out:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=f_out, mtime=0) as gz_out:
+                hashing_writer = _HashingFileWriter(f_out)
+                with gzip.GzipFile(
+                    filename="",
+                    mode="wb",
+                    fileobj=hashing_writer,
+                    mtime=0,
+                    compresslevel=3,
+                ) as gz_out:
                     gz_out.write(raw_nii_bytes)
                 f_out.flush()
                 os.fsync(f_out.fileno())
             if os.name != "nt":
                 os.chmod(out_path, 0o600)
-
-            digest = hashlib.sha256()
-            size_bytes = 0
-            with open(out_path, "rb") as f_in:
-                while True:
-                    chunk = f_in.read(65536)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    size_bytes += len(chunk)
+            size_bytes = hashing_writer.size_bytes
+            sha256_hex = hashing_writer.digest.hexdigest()
         except Exception:
             out_path.unlink(missing_ok=True)
             raise
@@ -458,7 +498,7 @@ def validate_and_canonicalize_mask(
         return CanonicalMaskResult(
             canonical_nii_gz_path=out_path,
             size_bytes=size_bytes,
-            sha256=digest.hexdigest(),
+            sha256=sha256_hex,
             label_voxel_counts={"1": count_1, "2": count_2, "4": count_4},
         )
     finally:
@@ -997,7 +1037,11 @@ class MaskVersionService:
             canonical_path = None
             self.storage._chmod_file(canon_stage_path)
 
-            stored_obj = self.storage.commit(validated_key)
+            stored_obj = self.storage.commit(
+                validated_key,
+                precomputed_sha256=canonical.sha256,
+                precomputed_size_bytes=canonical.size_bytes,
+            )
             committed_key = stored_obj.storage_key
             canonical_staging_key = None
 

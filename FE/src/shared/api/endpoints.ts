@@ -1,6 +1,15 @@
 import { listAdminUsers } from './adminUsers';
-import { apiRequest } from './client';
+import { API_BASE_URL, apiRequest } from './client';
 import { assertBinaryRequestCurrent, fetchProtectedBinary } from './maskVersions';
+import type {
+  UploadProgressInfo,
+  UploadTransferStats,
+} from './networkConfig';
+import {
+  needsClientGzipCompression,
+  prepareNiftiForUpload,
+} from './niftiUploadPrep';
+import { uploadMultipartWithProgress } from './uploadTransport';
 import type {
   AdminAuditEventListParams,
   AdminBenchmarksListParams,
@@ -189,6 +198,9 @@ export async function fetchSystemAvailability(
       worker_online: raw.worker_online,
       active_model_id:
         typeof raw.active_model_id === 'string' ? raw.active_model_id : null,
+      ...(Array.isArray(raw.required_modalities)
+        ? { required_modalities: raw.required_modalities }
+        : {}),
       updated_at:
         typeof raw.updated_at === 'string'
           ? raw.updated_at
@@ -466,31 +478,95 @@ export async function createAdminBenchmark(
     t2?: File | null;
     gtMask: File;
   },
-  options: { fixtureMode?: boolean } = {},
+  options: {
+    fixtureMode?: boolean;
+    signal?: AbortSignal;
+    onProgress?: (info: UploadProgressInfo) => void;
+    onTransferStats?: (stats: UploadTransferStats) => void;
+  } = {},
 ): Promise<AdminBenchmarkDetailDto> {
   if (options.fixtureMode) {
     return createFixtureAdminBenchmark(payload);
   }
-  const form = new FormData();
-  form.append('title', payload.title.trim());
-  form.append('target_worker_id', payload.targetWorkerId);
-  if (payload.notes?.trim()) {
-    form.append('notes', payload.notes.trim());
+  if (options.signal?.aborted) {
+    throw new DOMException('Đã hủy tải lên.', 'AbortError');
   }
-  form.append('flair', payload.flair);
-  form.append('t1ce', payload.t1ce);
-  if (payload.t1) {
-    form.append('t1', payload.t1);
-  }
-  if (payload.t2) {
-    form.append('t2', payload.t2);
-  }
-  form.append('gt_mask', payload.gtMask);
 
-  return apiRequest<AdminBenchmarkDetailDto>('/admin/benchmarks', {
-    method: 'POST',
-    body: form,
+  const entries: Array<{ field: string; file: File }> = [
+    { field: 'flair', file: payload.flair },
+    { field: 't1ce', file: payload.t1ce },
+    ...(payload.t1 ? [{ field: 't1', file: payload.t1 }] : []),
+    ...(payload.t2 ? [{ field: 't2', file: payload.t2 }] : []),
+    { field: 'gt_mask', file: payload.gtMask },
+  ];
+
+  const originalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+  const willCompress = entries.some((entry) => needsClientGzipCompression(entry.file));
+  if (willCompress) {
+    options.onProgress?.({
+      loadedBytes: 0,
+      totalBytes: originalBytes,
+      progressPercent: 0,
+      phase: 'compressing',
+      originalBytes,
+      wireBytes: originalBytes,
+    });
+  }
+
+  const preparedEntries = await Promise.all(
+    entries.map(async (entry) => ({
+      field: entry.field,
+      prep: await prepareNiftiForUpload(entry.file, { signal: options.signal }),
+    })),
+  );
+
+  const wireBytes = preparedEntries.reduce((sum, item) => sum + item.prep.wireBytes, 0);
+  const compressionMs = preparedEntries.reduce(
+    (maxMs, item) => Math.max(maxMs, item.prep.compressionMs),
+    0,
+  );
+  const compressed = preparedEntries.some((item) => item.prep.compressed);
+
+  const { data, stats } = await uploadMultipartWithProgress<AdminBenchmarkDetailDto>({
+    url: `${API_BASE_URL}/admin/benchmarks`,
+    buildFormData: () => {
+      const form = new FormData();
+      form.append('title', payload.title.trim());
+      form.append('target_worker_id', payload.targetWorkerId);
+      if (payload.notes?.trim()) {
+        form.append('notes', payload.notes.trim());
+      }
+      for (const item of preparedEntries) {
+        form.append(item.field, item.prep.file);
+      }
+      return form;
+    },
+    originalBytes,
+    wireBytes,
+    compressed,
+    compressionMs,
+    signal: options.signal,
+    onProgress: (_loaded, _total, info) => {
+      options.onProgress?.(info);
+    },
+    onPhaseChange: (phase, info) => {
+      options.onProgress?.({
+        loadedBytes: info?.loadedBytes ?? wireBytes,
+        totalBytes: info?.totalBytes ?? wireBytes,
+        progressPercent: info?.progressPercent ?? (phase === 'validating' ? 100 : 0),
+        phase,
+        originalBytes,
+        wireBytes,
+        compressed,
+        compressionMs,
+        attempt: info?.attempt,
+        maxAttempts: info?.maxAttempts,
+      });
+    },
   });
+
+  options.onTransferStats?.(stats);
+  return data;
 }
 
 export async function deleteAdminBenchmark(

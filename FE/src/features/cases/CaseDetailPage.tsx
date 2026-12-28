@@ -8,6 +8,7 @@ import {
   Layers,
   Pencil,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { useAuthStore } from '@/app/auth-store';
 import { getSessionEpoch } from '@/shared/api/client';
@@ -28,6 +29,13 @@ import {
   deleteMaskVersion,
   updateMaskVersionNote,
 } from '@/shared/api/maskVersions';
+import {
+  MAX_CONCURRENT_VOLUME_UPLOADS,
+  formatBytesMiB,
+  formatTransferSpeed,
+  type UploadTransferStats,
+} from '@/shared/api/networkConfig';
+import { matchBratsFiles } from '@/shared/api/niftiUploadPrep';
 import {
   MAX_UPLOAD_BYTES,
   deleteCase,
@@ -104,8 +112,21 @@ export function CaseDetailPage() {
   const [slotStates, setSlotStates] = React.useState<
     Record<VolumeModality, SlotUploadState>
   >(createIdleSlotStates);
-  const abortControllerRef = React.useRef<AbortController | null>(null);
-  const activeUploadModalityRef = React.useRef<VolumeModality | null>(null);
+  const abortControllersRef = React.useRef<
+    Partial<Record<VolumeModality, AbortController>>
+  >({});
+  const activeUploadModalitiesRef = React.useRef<Set<VolumeModality>>(new Set());
+  const batchStartedAtMsRef = React.useRef<number | null>(null);
+  const batchStatsRef = React.useRef<UploadTransferStats[]>([]);
+  const batchInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [batchDragOver, setBatchDragOver] = React.useState(false);
+  const [lastBatchSummary, setLastBatchSummary] = React.useState<{
+    count: number;
+    elapsedSec: number;
+    originalBytes: number;
+    wireBytes: number;
+    compressed: boolean;
+  } | null>(null);
   const currentCaseIdRef = React.useRef(id);
   currentCaseIdRef.current = id;
 
@@ -555,18 +576,49 @@ export function CaseDetailPage() {
   const startUploadForSlot = React.useCallback(
     async (modality: VolumeModality, file: File) => {
       const uploadEpoch = getSessionEpoch();
-      activeUploadModalityRef.current = modality;
       const controller = new AbortController();
-      abortControllerRef.current = controller;
+      abortControllersRef.current[modality] = controller;
+      activeUploadModalitiesRef.current.add(modality);
+      if (batchStartedAtMsRef.current === null) {
+        batchStartedAtMsRef.current = performance.now();
+        batchStatsRef.current = [];
+        setLastBatchSummary(null);
+      }
 
       const releaseActiveUpload = () => {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
+        if (abortControllersRef.current[modality] === controller) {
+          delete abortControllersRef.current[modality];
         }
-        if (activeUploadModalityRef.current === modality) {
-          activeUploadModalityRef.current = null;
+        activeUploadModalitiesRef.current.delete(modality);
+      };
+
+      const finalizeBatchIfIdle = async (shouldInvalidate: boolean) => {
+        if (activeUploadModalitiesRef.current.size > 0) {
+          return;
+        }
+        const batchStart = batchStartedAtMsRef.current;
+        const statsList = batchStatsRef.current;
+        batchStartedAtMsRef.current = null;
+        batchStatsRef.current = [];
+        if (batchStart !== null && statsList.length > 0) {
+          const elapsedSec = Math.max(0.01, (performance.now() - batchStart) / 1000);
+          const originalBytes = statsList.reduce((acc, s) => acc + s.originalBytes, 0);
+          const wireBytes = statsList.reduce((acc, s) => acc + s.wireBytes, 0);
+          const compressed = statsList.some((s) => s.compressed);
+          setLastBatchSummary({
+            count: statsList.length,
+            elapsedSec,
+            originalBytes,
+            wireBytes,
+            compressed,
+          });
+        }
+        if (shouldInvalidate) {
+          await invalidateCaseRelatedQueries();
         }
       };
+
+      let latestStats: UploadTransferStats | null = null;
 
       setSlotStates((prev) => ({
         ...prev,
@@ -577,17 +629,64 @@ export function CaseDetailPage() {
           loadedBytes: 0,
           totalBytes: file.size,
           phase: 'uploading',
+          originalBytes: file.size,
+          wireBytes: file.size,
         },
       }));
 
       try {
-        await uploadCaseVolume(id, modality, file, {
+        const uploadedVol = await uploadCaseVolume(id, modality, file, {
           fixtureMode,
           signal: controller.signal,
-          onProgress: (loaded, total) => {
+          onPhaseChange: (phase, info) => {
             if (
               uploadEpoch !== getSessionEpoch() ||
-              currentCaseIdRef.current !== id
+              currentCaseIdRef.current !== id ||
+              abortControllersRef.current[modality] !== controller
+            ) {
+              return;
+            }
+            setSlotStates((prev) => {
+              const curr = prev[modality];
+              if (curr.status !== 'uploading') return prev;
+              return {
+                ...prev,
+                [modality]: {
+                  ...curr,
+                  phase,
+                  ...(info?.loadedBytes !== undefined
+                    ? { loadedBytes: info.loadedBytes }
+                    : {}),
+                  ...(info?.totalBytes !== undefined
+                    ? { totalBytes: info.totalBytes }
+                    : {}),
+                  ...(info?.progressPercent !== undefined
+                    ? { progressPercent: info.progressPercent }
+                    : {}),
+                  ...(info?.originalBytes !== undefined
+                    ? { originalBytes: info.originalBytes }
+                    : {}),
+                  ...(info?.wireBytes !== undefined
+                    ? { wireBytes: info.wireBytes }
+                    : {}),
+                  ...(info?.compressed !== undefined
+                    ? { compressed: info.compressed }
+                    : {}),
+                  ...(info?.attempt !== undefined
+                    ? { attempt: info.attempt }
+                    : {}),
+                  ...(info?.maxAttempts !== undefined
+                    ? { maxAttempts: info.maxAttempts }
+                    : {}),
+                },
+              };
+            });
+          },
+          onProgress: (loaded, total, info) => {
+            if (
+              uploadEpoch !== getSessionEpoch() ||
+              currentCaseIdRef.current !== id ||
+              abortControllersRef.current[modality] !== controller
             ) {
               return;
             }
@@ -603,6 +702,13 @@ export function CaseDetailPage() {
                   loadedBytes: loaded,
                   totalBytes: total,
                   progressPercent: pct,
+                  phase: info?.phase ?? curr.phase,
+                  originalBytes: info?.originalBytes ?? curr.originalBytes,
+                  wireBytes: info?.wireBytes ?? curr.wireBytes,
+                  compressed: info?.compressed ?? curr.compressed,
+                  speedBytesPerSec: info?.speedBytesPerSec ?? curr.speedBytesPerSec,
+                  attempt: info?.attempt ?? curr.attempt,
+                  maxAttempts: info?.maxAttempts ?? curr.maxAttempts,
                 },
               };
             });
@@ -610,7 +716,8 @@ export function CaseDetailPage() {
           onValidatingPhase: () => {
             if (
               uploadEpoch !== getSessionEpoch() ||
-              currentCaseIdRef.current !== id
+              currentCaseIdRef.current !== id ||
+              abortControllersRef.current[modality] !== controller
             ) {
               return;
             }
@@ -627,28 +734,71 @@ export function CaseDetailPage() {
               };
             });
           },
+          onTransferStats: (stats) => {
+            latestStats = stats;
+          },
         });
 
+        const isCurrent = abortControllersRef.current[modality] === controller;
         releaseActiveUpload();
         if (
+          !isCurrent ||
           uploadEpoch !== getSessionEpoch() ||
           currentCaseIdRef.current !== id
         ) {
           return;
         }
+        const finalStats: UploadTransferStats = latestStats ?? {
+          originalBytes: file.size,
+          wireBytes: file.size,
+          compressed: false,
+          compressionMs: 0,
+          uploadMs: 0,
+          totalMs: 0,
+          averageBytesPerSec: 0,
+          attempts: 1,
+          serverTiming: null,
+        };
+        batchStatsRef.current.push(finalStats);
+
+        // Immediately reflect committed volume in query cache without waiting for batch refetch.
+        queryClient.setQueryData<typeof caseQuery.data>(
+          ['doctor', user?.id ?? 'anon', 'case', id, { fixtureMode }],
+          (old) =>
+            old
+              ? {
+                  ...old,
+                  volumes: [
+                    ...old.volumes.filter((v) => v.modality !== uploadedVol.modality),
+                    uploadedVol,
+                  ],
+                }
+              : old,
+        );
         setSlotStates((prev) => ({
           ...prev,
           [modality]: { status: 'idle' },
         }));
-        await invalidateCaseRelatedQueries();
+
+        const elapsedLabel =
+          finalStats.totalMs > 0
+            ? ` (${(finalStats.totalMs / 1000).toFixed(1)}s${
+                finalStats.compressed
+                  ? `, nén ${formatBytesMiB(finalStats.originalBytes)} → ${formatBytesMiB(finalStats.wireBytes)}`
+                  : ''
+              })`
+            : '';
         pushToast({
           variant: 'success',
           title: `Đã tải lên xung ${modality.toUpperCase()}`,
-          description: `${file.name} đã vượt qua kiểm tra NIfTI.`,
+          description: `${file.name} đã vượt qua kiểm tra NIfTI${elapsedLabel}.`,
         });
+        await finalizeBatchIfIdle(true);
       } catch (error) {
+        const isCurrent = abortControllersRef.current[modality] === controller;
         releaseActiveUpload();
         if (
+          !isCurrent ||
           uploadEpoch !== getSessionEpoch() ||
           currentCaseIdRef.current !== id
         ) {
@@ -659,7 +809,7 @@ export function CaseDetailPage() {
             ...prev,
             [modality]: { status: 'idle' },
           }));
-          await caseQuery.refetch();
+          await finalizeBatchIfIdle(true);
         } else {
           const normalized = normalizeApiError(error);
           setSlotStates((prev) => ({
@@ -671,107 +821,179 @@ export function CaseDetailPage() {
               fileName: file.name,
             },
           }));
-          await caseQuery.refetch();
+          await finalizeBatchIfIdle(true);
         }
       } finally {
         releaseActiveUpload();
       }
     },
-    [id, fixtureMode, invalidateCaseRelatedQueries, pushToast, caseQuery],
+    [id, fixtureMode, invalidateCaseRelatedQueries, pushToast, queryClient, user?.id],
   );
 
-  // Hàng đợi tuần tự: chỉ upload 1 xung tại một thời điểm
+  // Tải lên song song tối đa 4 xung MRI cùng lúc để tối ưu tốc độ BraTS2020 (<10s)
   React.useEffect(() => {
-    if (activeUploadModalityRef.current !== null) {
-      return;
-    }
-    const isAnyUploading = ALL_MODALITIES.some(
-      (mod) => slotStates[mod].status === 'uploading',
-    );
-    if (isAnyUploading) {
+    const activeCount = activeUploadModalitiesRef.current.size;
+    let slotsAvailable = MAX_CONCURRENT_VOLUME_UPLOADS - activeCount;
+    if (slotsAvailable <= 0) {
       return;
     }
 
-    const nextModality =
-      ALL_MODALITIES.find((mod) => slotStates[mod].status === 'queued') ?? null;
-
-    if (nextModality) {
-      const queuedState = slotStates[nextModality];
-      if (queuedState.status === 'queued') {
-        void startUploadForSlot(nextModality, queuedState.file);
+    for (const mod of ALL_MODALITIES) {
+      if (slotsAvailable <= 0) break;
+      if (activeUploadModalitiesRef.current.has(mod)) continue;
+      const st = slotStates[mod];
+      if (st.status === 'queued') {
+        slotsAvailable -= 1;
+        void startUploadForSlot(mod, st.file);
       }
     }
   }, [slotStates, startUploadForSlot]);
 
   React.useEffect(() => {
     setSlotStates(createIdleSlotStates());
+    setLastBatchSummary(null);
     return () => {
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
-      activeUploadModalityRef.current = null;
+      for (const ctrl of Object.values(abortControllersRef.current)) {
+        ctrl?.abort();
+      }
+      abortControllersRef.current = {};
+      activeUploadModalitiesRef.current.clear();
+      batchStartedAtMsRef.current = null;
+      batchStatsRef.current = [];
     };
   }, [id]);
 
-  const handleSelectFile = (modality: VolumeModality, file: File) => {
-    if (!hasValidNiftiExtension(file.name)) {
-      setSlotStates((prev) => ({
-        ...prev,
-        [modality]: {
-          status: 'error',
-          message:
-            'Định dạng tệp không hợp lệ. Chỉ chấp nhận tệp NIfTI (.nii hoặc .nii.gz).',
-          requestId: null,
-          fileName: file.name,
-        },
-      }));
-      return;
-    }
+  const handleSelectFile = React.useCallback(
+    (modality: VolumeModality, file: File) => {
+      if (!hasValidNiftiExtension(file.name)) {
+        setSlotStates((prev) => ({
+          ...prev,
+          [modality]: {
+            status: 'error',
+            message:
+              'Định dạng tệp không hợp lệ. Chỉ chấp nhận tệp NIfTI (.nii hoặc .nii.gz).',
+            requestId: null,
+            fileName: file.name,
+          },
+        }));
+        return;
+      }
 
-    if (file.size <= 0) {
-      setSlotStates((prev) => ({
-        ...prev,
-        [modality]: {
-          status: 'error',
-          message: 'Tệp rỗng (0 bytes). Vui lòng chọn tệp NIfTI hợp lệ.',
-          requestId: null,
-          fileName: file.name,
-        },
-      }));
-      return;
-    }
+      if (file.size <= 0) {
+        setSlotStates((prev) => ({
+          ...prev,
+          [modality]: {
+            status: 'error',
+            message: 'Tệp rỗng (0 bytes). Vui lòng chọn tệp NIfTI hợp lệ.',
+            requestId: null,
+            fileName: file.name,
+          },
+        }));
+        return;
+      }
 
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setSlotStates((prev) => ({
-        ...prev,
-        [modality]: {
-          status: 'error',
-          message: `Dung lượng tệp (${(file.size / (1024 * 1024)).toFixed(1)} MiB) vượt quá giới hạn tối đa 100 MiB.`,
-          requestId: null,
-          fileName: file.name,
-        },
-      }));
-      return;
-    }
+      if (file.size > MAX_UPLOAD_BYTES) {
+        setSlotStates((prev) => ({
+          ...prev,
+          [modality]: {
+            status: 'error',
+            message: `Dung lượng tệp (${(file.size / (1024 * 1024)).toFixed(1)} MiB) vượt quá giới hạn tối đa 100 MiB.`,
+            requestId: null,
+            fileName: file.name,
+          },
+        }));
+        return;
+      }
 
-    if (hasSegInFilename(file.name)) {
+      if (hasSegInFilename(file.name)) {
+        setSlotStates((prev) => ({
+          ...prev,
+          [modality]: {
+            status: 'seg_warning',
+            file,
+          },
+        }));
+        return;
+      }
+
       setSlotStates((prev) => ({
         ...prev,
         [modality]: {
-          status: 'seg_warning',
+          status: 'queued',
           file,
         },
       }));
-      return;
-    }
+    },
+    [],
+  );
 
-    setSlotStates((prev) => ({
-      ...prev,
-      [modality]: {
-        status: 'queued',
-        file,
-      },
-    }));
-  };
+  const handleBatchFiles = React.useCallback(
+    (fileList: FileList | File[]) => {
+      if (isInputsLocked) return;
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const { matched, ignoredSegFiles, unmatchedFiles } = matchBratsFiles(files, {
+        includeSeg: false,
+      });
+
+      const assigned: VolumeModality[] = [];
+      const skippedOccupied: VolumeModality[] = [];
+
+      for (const mod of ALL_MODALITIES) {
+        const file = matched[mod];
+        if (!file) continue;
+        const alreadyExists = Boolean(volumesByModality[mod]);
+        const busy =
+          slotStates[mod].status === 'uploading' ||
+          slotStates[mod].status === 'queued';
+        if (alreadyExists || busy) {
+          skippedOccupied.push(mod);
+          continue;
+        }
+        handleSelectFile(mod, file);
+        assigned.push(mod);
+      }
+
+      if (assigned.length > 0) {
+        pushToast({
+          variant: 'info',
+          title: `Đang tải lên song song ${assigned.length} xung MRI`,
+          description: `Đã tự động nhận diện: ${assigned
+            .map((m) => (m === 't1ce' ? 'T1ce' : m.toUpperCase()))
+            .join(', ')}.`,
+        });
+      }
+      if (skippedOccupied.length > 0) {
+        pushToast({
+          variant: 'warning',
+          title: 'Một số xung đã tồn tại hoặc đang tải lên',
+          description: `Đã bỏ qua: ${skippedOccupied
+            .map((m) => (m === 't1ce' ? 'T1ce' : m.toUpperCase()))
+            .join(', ')}. Hãy xóa xung cũ trước khi tải lại.`,
+        });
+      }
+      if (ignoredSegFiles.length > 0 || unmatchedFiles.length > 0) {
+        const details: string[] = [];
+        if (ignoredSegFiles.length > 0) {
+          details.push(
+            `Bỏ qua ${ignoredSegFiles.length} tệp nhãn _seg (${ignoredSegFiles.map((f) => f.name).join(', ')})`,
+          );
+        }
+        if (unmatchedFiles.length > 0) {
+          details.push(
+            `Không nhận diện được ${unmatchedFiles.length} tệp (${unmatchedFiles.map((f) => f.name).join(', ')})`,
+          );
+        }
+        pushToast({
+          variant: 'warning',
+          title: 'Đã bỏ qua một số tệp không khớp tên BraTS',
+          description: details.join(' · '),
+        });
+      }
+    },
+    [handleSelectFile, isInputsLocked, pushToast, slotStates, volumesByModality],
+  );
 
   const handleConfirmSegUpload = (modality: VolumeModality) => {
     setSlotStates((prev) => {
@@ -803,13 +1025,43 @@ export function CaseDetailPage() {
       }));
       return;
     }
-    if (
-      current.status === 'uploading' &&
-      activeUploadModalityRef.current === modality
-    ) {
-      abortControllerRef.current?.abort();
+    if (current.status === 'uploading') {
+      const ctrl = abortControllersRef.current[modality];
+      delete abortControllersRef.current[modality];
+      activeUploadModalitiesRef.current.delete(modality);
+      ctrl?.abort();
+      setSlotStates((prev) => ({
+        ...prev,
+        [modality]: { status: 'idle' },
+      }));
     }
   };
+
+  const activeBatchUploads = React.useMemo(() => {
+    const active = ALL_MODALITIES.map((mod) => ({ mod, state: slotStates[mod] })).filter(
+      (
+        entry,
+      ): entry is {
+        mod: VolumeModality;
+        state: Extract<SlotUploadState, { status: 'uploading' }>;
+      } => entry.state.status === 'uploading',
+    );
+    if (active.length === 0) return null;
+    const totalWire = active.reduce((sum, item) => sum + (item.state.wireBytes ?? item.state.totalBytes), 0);
+    const totalLoaded = active.reduce((sum, item) => sum + item.state.loadedBytes, 0);
+    const totalOriginal = active.reduce((sum, item) => sum + (item.state.originalBytes ?? item.state.totalBytes), 0);
+    const totalSpeed = active.reduce((sum, item) => sum + (item.state.speedBytesPerSec ?? 0), 0);
+    const compressed = active.some((item) => Boolean(item.state.compressed));
+    return {
+      count: active.length,
+      totalWire,
+      totalLoaded,
+      totalOriginal,
+      totalSpeed,
+      compressed,
+      percent: totalWire > 0 ? Math.min(100, Math.round((totalLoaded / totalWire) * 100)) : 0,
+    };
+  }, [slotStates]);
 
   const handleConfirmDeleteVolume = async () => {
     if (!deletingVolume) return;
@@ -1168,6 +1420,89 @@ export function CaseDetailPage() {
               </div>
             )}
           </section>
+
+          {!isInputsLocked && (
+            <section
+              aria-label="Tải nhanh bộ BraTS2020"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setBatchDragOver(true);
+              }}
+              onDragLeave={() => setBatchDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setBatchDragOver(false);
+                if (e.dataTransfer.files?.length) {
+                  handleBatchFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`refract-panel flex flex-col gap-3 border border-dashed p-4 transition-colors sm:flex-row sm:items-center sm:justify-between ${
+                batchDragOver
+                  ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)]'
+                  : 'border-[var(--color-rule)]'
+              }`}
+            >
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-[var(--color-ink)]">
+                  Tải nhanh bộ 4 tệp BraTS2020 (FLAIR, T1ce, T1, T2)
+                </p>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                  Kéo thả hoặc chọn nhiều tệp <span className="font-mono">.nii</span> /{' '}
+                  <span className="font-mono">.nii.gz</span> cùng lúc — tự nhận diện xung, nén gzip trên trình duyệt và tải song song.
+                </p>
+                {activeBatchUploads && (
+                  <p className="mt-1 font-mono text-xs text-[var(--color-accent)] tabular-nums">
+                    Đang tải song song {activeBatchUploads.count} tệp ·{' '}
+                    {activeBatchUploads.percent}% (
+                    {formatBytesMiB(activeBatchUploads.totalLoaded)} /{' '}
+                    {formatBytesMiB(activeBatchUploads.totalWire)}
+                    {activeBatchUploads.compressed
+                      ? `, gốc ${formatBytesMiB(activeBatchUploads.totalOriginal)}`
+                      : ''}
+                    {activeBatchUploads.totalSpeed > 0
+                      ? ` · ${formatTransferSpeed(activeBatchUploads.totalSpeed)}`
+                      : ''}
+                    )
+                  </p>
+                )}
+                {!activeBatchUploads && lastBatchSummary && (
+                  <p className="mt-1 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                    Hoàn tất {lastBatchSummary.count} tệp trong{' '}
+                    {lastBatchSummary.elapsedSec.toFixed(1)}s
+                    {lastBatchSummary.compressed
+                      ? ` (nén ${formatBytesMiB(lastBatchSummary.originalBytes)} → ${formatBytesMiB(lastBatchSummary.wireBytes)})`
+                      : ` (${formatBytesMiB(lastBatchSummary.wireBytes)})`}
+                  </p>
+                )}
+              </div>
+              <div className="shrink-0">
+                <input
+                  ref={batchInputRef}
+                  type="file"
+                  multiple
+                  accept=".nii,.nii.gz"
+                  className="sr-only"
+                  aria-label="Chọn nhanh bộ 4 tệp BraTS2020"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      handleBatchFiles(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => batchInputRef.current?.click()}
+                >
+                  <Upload className="size-4" aria-hidden="true" />
+                  Chọn bộ tệp BraTS
+                </Button>
+              </div>
+            </section>
+          )}
 
           <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {ALL_MODALITIES.map((mod) => (

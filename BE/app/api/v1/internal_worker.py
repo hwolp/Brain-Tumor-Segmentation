@@ -199,7 +199,7 @@ def fail_job(
 def _iter_file_chunks(handle) -> Iterator[bytes]:
     try:
         while True:
-            chunk = handle.read(65536)
+            chunk = handle.read(524288)
             if not chunk:
                 return
             yield chunk

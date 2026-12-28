@@ -50,9 +50,31 @@ jobs:
         run: |
           repo_lc="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           short_sha="${GITHUB_SHA::7}"
-          echo "api_image=ghcr.io/${repo_lc}-api" >> "$GITHUB_OUTPUT"
-          echo "web_image=ghcr.io/${repo_lc}-web" >> "$GITHUB_OUTPUT"
-          echo "image_tag=sha-${short_sha}" >> "$GITHUB_OUTPUT"
+          api_image="ghcr.io/${repo_lc}-api"
+          web_image="ghcr.io/${repo_lc}-web"
+          image_tag="sha-${short_sha}"
+          push_latest="false"
+          if [ "${{ github.ref }}" = "refs/heads/master" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            push_latest="true"
+          fi
+          echo "api_image=${api_image}" >> "$GITHUB_OUTPUT"
+          echo "web_image=${web_image}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
+          echo "push_latest=${push_latest}" >> "$GITHUB_OUTPUT"
+          {
+            echo "api_tags<<EOF"
+            echo "${api_image}:${image_tag}"
+            if [ "$push_latest" = "true" ]; then
+              echo "${api_image}:latest"
+            fi
+            echo "EOF"
+            echo "web_tags<<EOF"
+            echo "${web_image}:${image_tag}"
+            if [ "$push_latest" = "true" ]; then
+              echo "${web_image}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -70,9 +92,7 @@ jobs:
           context: ./BE
           file: ./BE/Dockerfile
           push: true
-          tags: |
-            ${{ steps.meta.outputs.api_image }}:${{ steps.meta.outputs.image_tag }}
-            ${{ steps.meta.outputs.api_image }}:latest
+          tags: ${{ steps.meta.outputs.api_tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -85,9 +105,7 @@ jobs:
           context: ./FE
           file: ./FE/Dockerfile.prod
           push: true
-          tags: |
-            ${{ steps.meta.outputs.web_image }}:${{ steps.meta.outputs.image_tag }}
-            ${{ steps.meta.outputs.web_image }}:latest
+          tags: ${{ steps.meta.outputs.web_tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
