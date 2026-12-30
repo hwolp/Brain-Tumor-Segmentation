@@ -76,6 +76,17 @@ class MaskVersionRepository:
             .limit(1)
         )
 
+    def count_active_for_case(self, case_id: uuid.UUID) -> int:
+        return int(
+            self.db.scalar(
+                select(func.count(MaskVersion.id)).where(
+                    MaskVersion.case_id == case_id,
+                    MaskVersion.deleted_at.is_(None),
+                )
+            )
+            or 0
+        )
+
     def list_for_case(
         self,
         *,

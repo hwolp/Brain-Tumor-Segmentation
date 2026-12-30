@@ -48,7 +48,11 @@ const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
   patient_code_exists: 'Mã bệnh nhân đã tồn tại trong danh sách của bạn.',
   patient_not_found:
     'Không tìm thấy hồ sơ bệnh nhân hoặc bạn không có quyền truy cập.',
+  patient_has_cases:
+    'Không thể xóa hồ sơ bệnh nhân vì vẫn còn ca chụp. Vui lòng xóa các ca chụp trước khi xóa hồ sơ.',
   case_not_found: 'Không tìm thấy ca chụp hoặc bạn không có quyền truy cập.',
+  case_has_mask_versions:
+    'Không thể xóa ca chụp vì đã có phiên bản mask phân đoạn.',
   volume_not_found: 'Không tìm thấy khối ảnh MRI trong ca chụp.',
   file_not_found: 'Không tìm thấy tệp dữ liệu hoặc ảnh NIfTI trên hệ thống lưu trữ.',
   idempotency_conflict:
@@ -241,6 +245,8 @@ const PREFER_SERVER_MESSAGE_CODES = new Set([
   'unsupported_geometry',
   'storage_quota_exceeded',
   'duplicate_volume_content',
+  'patient_has_cases',
+  'case_has_mask_versions',
 ]);
 
 function hasVietnameseDiacritics(msg: string): boolean {

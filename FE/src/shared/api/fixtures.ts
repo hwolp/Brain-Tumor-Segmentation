@@ -778,6 +778,13 @@ export function fixtureDeletePatient(patientId: string): DeletionStatusOut {
       requestId: 'req-fixture-patient-job-409',
     });
   }
+  if (patientCases.length > 0) {
+    throw new ApiClientError({
+      status: 409,
+      code: 'patient_has_cases',
+      requestId: 'req-fixture-patient-cases-409',
+    });
+  }
   FIXTURE_PATIENTS.splice(idx, 1);
   for (let i = FIXTURE_CASES.length - 1; i >= 0; i -= 1) {
     if (FIXTURE_CASES[i]!.patient_id === patientId) {
@@ -902,6 +909,16 @@ export function fixtureDeleteCase(caseId: string): DeletionStatusOut {
       status: 409,
       code: 'active_job_conflict',
       requestId: 'req-fixture-case-job-409',
+    });
+  }
+  const hasMasks =
+    FIXTURE_MASK_VERSIONS.some((mv) => mv.case_id === caseId) ||
+    Boolean(FIXTURE_CASES[idx]?.latest_mask_version_id);
+  if (hasMasks) {
+    throw new ApiClientError({
+      status: 409,
+      code: 'case_has_mask_versions',
+      requestId: 'req-fixture-case-masks-409',
     });
   }
   const removed = FIXTURE_CASES[idx]!;

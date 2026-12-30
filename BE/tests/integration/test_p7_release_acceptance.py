@@ -736,6 +736,15 @@ def test_p7_security_refresh_reuse_mid_save_expiry_conflict_and_orphan_cleanup(
     assert cleanup_summary["orphan_objects_removed"] >= 1
     assert not (storage.objects_root / obj_orphan.storage_key).exists()
 
+    del_c1_blocked = p7_client.delete(f"/api/v1/cases/{c1_id}", headers=_auth(tok))
+    assert del_c1_blocked.status_code == 409
+    assert del_c1_blocked.json()["error"]["code"] == "case_has_mask_versions"
+
+    winner_v2 = next(body for status, body in outcomes if status == 201)
+    for mv_id in (winner_v2["id"], m_v1["id"]):
+        del_mv = p7_client.delete(f"/api/v1/mask-versions/{mv_id}", headers=_auth(tok))
+        assert del_mv.status_code == 202
+
     del_c1 = p7_client.delete(f"/api/v1/cases/{c1_id}", headers=_auth(tok))
     assert del_c1.status_code == 202
     assert del_c1.json()["status"] == "deleted"

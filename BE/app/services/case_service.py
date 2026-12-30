@@ -397,6 +397,23 @@ class CaseService:
                 message="Không thể xóa ca chụp khi có tác vụ AI đang chờ hoặc đang chạy.",
             )
 
+        active_mask_count = self.mask_versions.count_active_for_case(case.id)
+        if active_mask_count > 0:
+            raise AppError(
+                status_code=409,
+                code="case_has_mask_versions",
+                message=(
+                    f"Không thể xóa ca chụp vì đã có {active_mask_count} phiên bản mask phân đoạn."
+                ),
+                details=[
+                    {
+                        "field": "mask_versions",
+                        "reason": f"Case still has {active_mask_count} active mask version(s)",
+                        "type": "case_has_mask_versions",
+                    }
+                ],
+            )
+
         now = datetime.now(UTC)
         case.deleting_at = now
         case.notes = None

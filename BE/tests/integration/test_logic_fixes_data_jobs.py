@@ -570,7 +570,20 @@ def test_patient_delete_finalizes_clean_case_even_if_sibling_case_file_fails_unl
             raise OSError("simulated busy file")
         real_delete(self, storage_key)
 
+    # Patient cannot be deleted while active cases remain -> 409 patient_has_cases
+    r_blocked_pat = fix_client.delete(f"/api/v1/patients/{pat_id}", headers=hdrs)
+    assert r_blocked_pat.status_code == 409
+    assert r_blocked_pat.json()["error"]["code"] == "patient_has_cases"
+
     with patch.object(LocalStorageAdapter, "delete", _fail_busy_key):
+        del_clean_resp = fix_client.delete(f"/api/v1/cases/{case_clean_id}", headers=hdrs)
+        assert del_clean_resp.status_code == 202
+        assert del_clean_resp.json()["status"] == "deleted"
+
+        del_busy_resp = fix_client.delete(f"/api/v1/cases/{case_busy_id}", headers=hdrs)
+        assert del_busy_resp.status_code == 202
+        assert del_busy_resp.json()["status"] == "deleting"
+
         del_resp = fix_client.delete(f"/api/v1/patients/{pat_id}", headers=hdrs)
     assert del_resp.status_code == 202
     assert del_resp.json()["status"] == "deleting"

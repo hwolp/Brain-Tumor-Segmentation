@@ -90,6 +90,11 @@ export function PatientDetailPage() {
   const sortedCases = [...(detailQuery.data?.cases ?? [])].sort((a, b) =>
     b.study_date.localeCompare(a.study_date),
   );
+  const activeCaseCount = Math.max(
+    sortedCases.length,
+    detailQuery.data?.patient?.case_count ?? 0,
+  );
+  const hasCases = activeCaseCount > 0;
 
   const handleUpdatePatient = async (payload: PatientCreateRequest) => {
     setIsUpdatingPatient(true);
@@ -143,7 +148,7 @@ export function PatientDetailPage() {
         description:
           deletion.status === 'deleting'
             ? 'Quyền truy cập hồ sơ đã bị thu hồi ngay; hệ thống đang tiếp tục dọn dẹp tệp lưu trữ nền.'
-            : 'Hồ sơ và toàn bộ ca chụp/tệp liên quan đã được xóa.',
+            : 'Hồ sơ bệnh nhân đã được xóa.',
       });
       navigate('/doctor/patients', { replace: true });
       queryClient.removeQueries({
@@ -310,6 +315,12 @@ export function PatientDetailPage() {
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={hasCases}
+                  title={
+                    hasCases
+                      ? `Không thể xóa hồ sơ khi bệnh nhân đang có ${activeCaseCount} ca chụp. Vui lòng xóa các ca chụp trước.`
+                      : undefined
+                  }
                   onClick={() => {
                     setDeleteError(null);
                     setDeleteOpen(true);
@@ -378,7 +389,7 @@ export function PatientDetailPage() {
             }}
             onConfirm={handleConfirmDeletePatient}
             title="Xóa hồ sơ bệnh nhân?"
-            description={`Thao tác này sẽ xóa hồ sơ ${detailQuery.data.patient.full_name} (${detailQuery.data.patient.patient_code}), các ca chụp và toàn bộ tệp MRI/mask liên quan. Không thể hoàn tác.`}
+            description={`Thao tác này sẽ xóa hồ sơ ${detailQuery.data.patient.full_name} (${detailQuery.data.patient.patient_code}). Chỉ có thể xóa hồ sơ khi bệnh nhân không còn ca chụp nào. Không thể hoàn tác.`}
             confirmLabel="Xóa hồ sơ"
             variant="destructive"
             isSubmitting={isDeletingPatient}

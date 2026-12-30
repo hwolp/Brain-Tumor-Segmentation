@@ -1356,16 +1356,26 @@ def test_create_case_vs_delete_patient_concurrent_race(
         c_status = f_create.result()
         d_status = f_del.result()
 
-    assert d_status == 202
-    assert c_status in {201, 404}
-    # Patient is deleted and no orphaned active case remains
-    assert p3_client.get(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok)).status_code == 404
+    assert (c_status, d_status) in {(404, 202), (201, 409)}
     active_cases = (
         p3_db_session.query(Case)
-        .filter(Case.patient_id == uuid.UUID(pat_id), Case.deleted_at.is_(None))
+        .filter(
+            Case.patient_id == uuid.UUID(pat_id),
+            Case.deleting_at.is_(None),
+            Case.deleted_at.is_(None),
+        )
         .all()
     )
-    assert active_cases == []
+    if d_status == 202:
+        # Delete won first -> create_case got 404, patient deleted, zero orphaned cases
+        r_pat_after = p3_client.get(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok))
+        assert r_pat_after.status_code == 404
+        assert active_cases == []
+    else:
+        # Create won first -> delete_patient blocked with 409 patient_has_cases
+        r_pat_after = p3_client.get(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok))
+        assert r_pat_after.status_code == 200
+        assert len(active_cases) == 1
 
 
 def test_db_engine_hides_parameters_and_errors_never_log_sql_detail(
@@ -1618,5 +1628,66 @@ def test_duplicate_volume_content_rejected_across_modalities_and_reupload_allowe
         files={"file": ("patient_t1ce.nii", shared_nii, "application/octet-stream")},
     )
     assert r_after_del.status_code == 201, r_after_del.text
+
+
+def test_delete_patient_blocked_when_active_cases_exist_and_allowed_once_empty(
+    p3_client: TestClient,
+    p3_db_session: Session,
+) -> None:
+    _seed_user(p3_db_session, username="doc_pat_guard")
+    tok = _login(p3_client, "doc_pat_guard")
+
+    pat_id = p3_client.post(
+        "/api/v1/patients",
+        headers=_auth_header(tok),
+        json={
+            "patient_code": "BN-GUARD-01",
+            "full_name": "Patient Guard",
+            "birth_year": 1983,
+            "sex": "female",
+        },
+    ).json()["id"]
+    today_vn = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date().isoformat()
+    case_id = p3_client.post(
+        f"/api/v1/patients/{pat_id}/cases",
+        headers={**_auth_header(tok), "Idempotency-Key": str(uuid.uuid4())},
+        json={"study_date": today_vn, "notes": "Active case blocking patient delete"},
+    ).json()["id"]
+
+    r_vol = p3_client.post(
+        f"/api/v1/cases/{case_id}/volumes",
+        headers=_auth_header(tok),
+        data={"modality": "flair"},
+        files={"file": ("flair.nii.gz", _make_nifti_gz_bytes((16, 16, 16)), "application/gzip")},
+    )
+    assert r_vol.status_code == 201, r_vol.text
+    file_id = r_vol.json()["file_id"]
+
+    # Deleting patient with active case -> 409 patient_has_cases
+    r_blocked = p3_client.delete(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok))
+    assert r_blocked.status_code == 409, r_blocked.text
+    assert r_blocked.json()["error"]["code"] == "patient_has_cases"
+
+    # Patient, case, and MRI file remain intact
+    assert (
+        p3_client.get(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok)).status_code == 200
+    )
+    assert p3_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok)).status_code == 200
+    assert (
+        p3_client.get(f"/api/v1/files/{file_id}/content", headers=_auth_header(tok)).status_code
+        == 200
+    )
+
+    # Delete the case first -> then patient delete succeeds
+    r_del_case = p3_client.delete(f"/api/v1/cases/{case_id}", headers=_auth_header(tok))
+    assert r_del_case.status_code == 202, r_del_case.text
+
+    r_del_pat = p3_client.delete(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok))
+    assert r_del_pat.status_code == 202, r_del_pat.text
+    assert r_del_pat.json()["status"] == "deleted"
+    assert (
+        p3_client.get(f"/api/v1/patients/{pat_id}", headers=_auth_header(tok)).status_code == 404
+    )
+
 
 

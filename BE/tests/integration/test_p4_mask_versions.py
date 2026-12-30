@@ -478,7 +478,15 @@ def test_qa_mask_04_owner_scoping_admin_403_and_case_deletion_cleanup(
     r_file = p4_client.get(f"/api/v1/files/{mv_file_id}/content", headers=_auth_header(tok_a))
     assert r_file.status_code == 200
 
-    # Delete case -> cleans up mask file, scrubs note, clears latest_mask_version_id
+    # Deleting case with an active mask version is blocked -> 409 case_has_mask_versions
+    r_del_blocked = p4_client.delete(f"/api/v1/cases/{case_id}", headers=_auth_header(tok_a))
+    assert r_del_blocked.status_code == 409
+    assert r_del_blocked.json()["error"]["code"] == "case_has_mask_versions"
+
+    # Delete manual mask first, then delete case -> cleans up files and clears head
+    r_del_mv = p4_client.delete(f"/api/v1/mask-versions/{mv_id}", headers=_auth_header(tok_a))
+    assert r_del_mv.status_code == 202
+
     r_del = p4_client.delete(f"/api/v1/cases/{case_id}", headers=_auth_header(tok_a))
     assert r_del.status_code == 202
     assert r_del.json()["status"] == "deleted"
@@ -1131,3 +1139,69 @@ def test_update_mask_version_note_supports_ai_and_manual_enforces_validation_and
         ).status_code
         == 404
     )
+
+
+def test_delete_case_blocked_when_ai_or_manual_mask_version_exists(
+    p4_client: TestClient,
+    p4_db_session: Session,
+    test_settings: Settings,
+) -> None:
+    doctor = _seed_user(p4_db_session, username="doc_p4_case_guard")
+    tok = _login(p4_client, "doc_p4_case_guard")
+
+    # 1. Case with manual mask version -> DELETE /cases/{id} blocked (409 case_has_mask_versions)
+    case_id = _create_patient_and_case(p4_client, tok, code="PAT-P4-CASE-GUARD-1")
+    vol = _upload_volume(p4_client, tok, case_id, "t1ce", shape=(4, 4, 4))
+    mask_bytes = _make_nifti_gz_bytes(np.zeros((4, 4, 4), dtype=np.uint8))
+
+    r_save = p4_client.post(
+        f"/api/v1/cases/{case_id}/mask-versions",
+        headers={**_auth_header(tok), "Idempotency-Key": str(uuid.uuid4())},
+        data={"reference_volume_id": vol["id"], "note": "Manual mask"},
+        files={"mask": ("manual.nii.gz", mask_bytes, "application/gzip")},
+    )
+    assert r_save.status_code == 201, r_save.text
+    mv_id = r_save.json()["id"]
+    mv_file_id = r_save.json()["file_id"]
+
+    r_blocked_manual = p4_client.delete(f"/api/v1/cases/{case_id}", headers=_auth_header(tok))
+    assert r_blocked_manual.status_code == 409, r_blocked_manual.text
+    assert r_blocked_manual.json()["error"]["code"] == "case_has_mask_versions"
+    assert p4_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok)).status_code == 200
+    assert (
+        p4_client.get(f"/api/v1/mask-versions/{mv_id}", headers=_auth_header(tok)).status_code
+        == 200
+    )
+    assert (
+        p4_client.get(f"/api/v1/files/{mv_file_id}/content", headers=_auth_header(tok)).status_code
+        == 200
+    )
+
+    # Deleting the manual mask removes the blocker -> DELETE /cases/{id} succeeds
+    assert (
+        p4_client.delete(f"/api/v1/mask-versions/{mv_id}", headers=_auth_header(tok)).status_code
+        == 202
+    )
+    r_del_after = p4_client.delete(f"/api/v1/cases/{case_id}", headers=_auth_header(tok))
+    assert r_del_after.status_code == 202, r_del_after.text
+    assert r_del_after.json()["status"] == "deleted"
+
+    # 2. Case with AI mask version -> DELETE /cases/{id} blocked (409 case_has_mask_versions)
+    case2_id = _create_patient_and_case(p4_client, tok, code="PAT-P4-CASE-GUARD-2")
+    vol2 = _upload_volume(p4_client, tok, case2_id, "t1ce", shape=(4, 4, 4))
+    _seed_ai_mask_version(
+        p4_db_session,
+        settings=test_settings,
+        doctor_id=doctor.id,
+        case_id=uuid.UUID(case2_id),
+        reference_volume_id=uuid.UUID(vol2["id"]),
+        version_number=1,
+    )
+
+    r_blocked_ai = p4_client.delete(f"/api/v1/cases/{case2_id}", headers=_auth_header(tok))
+    assert r_blocked_ai.status_code == 409, r_blocked_ai.text
+    assert r_blocked_ai.json()["error"]["code"] == "case_has_mask_versions"
+    assert (
+        p4_client.get(f"/api/v1/cases/{case2_id}", headers=_auth_header(tok)).status_code == 200
+    )
+

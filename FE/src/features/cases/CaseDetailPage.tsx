@@ -1315,7 +1315,7 @@ export function CaseDetailPage() {
         description:
           deletion.status === 'deleting'
             ? 'Quyền truy cập ca chụp đã bị thu hồi ngay; hệ thống đang tiếp tục dọn dẹp tệp lưu trữ nền.'
-            : 'Ca chụp và toàn bộ tệp MRI/mask liên quan đã được xóa.',
+            : 'Ca chụp và các tệp MRI liên quan đã được xóa.',
       });
       navigate(
         parentPatientId
@@ -1365,6 +1365,16 @@ export function CaseDetailPage() {
             <Button
               variant="outline"
               size="sm"
+              disabled={hasMaskVersions}
+              title={
+                hasMaskVersions
+                  ? `Không thể xóa ca chụp vì đã có ${
+                      data.maskVersions.length > 0
+                        ? data.maskVersions.length
+                        : 'ít nhất 1'
+                    } phiên bản mask phân đoạn.`
+                  : undefined
+              }
               onClick={() => {
                 setDeleteCaseError(null);
                 setDeleteCaseOpen(true);
@@ -2073,7 +2083,7 @@ export function CaseDetailPage() {
             }}
             onConfirm={handleConfirmDeleteCase}
             title="Xóa ca chụp MRI?"
-            description="Thao tác này sẽ xóa ca chụp, các tệp MRI và toàn bộ phiên bản mask liên quan. Không thể hoàn tác."
+            description="Thao tác này sẽ xóa ca chụp và các tệp MRI đầu vào liên quan. Chỉ có thể xóa ca chụp khi chưa có phiên bản mask phân đoạn. Không thể hoàn tác."
             confirmLabel="Xóa ca chụp"
             variant="destructive"
             isSubmitting={isDeletingCase}

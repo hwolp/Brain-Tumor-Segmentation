@@ -152,7 +152,7 @@ export function PatientsListPage() {
         description:
           deletion.status === 'deleting'
             ? `Quyền truy cập hồ sơ ${deletedName} đã bị thu hồi ngay; hệ thống đang tiếp tục dọn dẹp tệp lưu trữ nền.`
-            : `Đã xóa hồ sơ ${deletedName} và toàn bộ dữ liệu liên quan.`,
+            : `Đã xóa hồ sơ ${deletedName}.`,
       });
     } catch (error) {
       const normalized = normalizeApiError(error);
@@ -221,39 +221,49 @@ export function PatientsListPage() {
       header: 'Thao tác',
       align: 'right',
       cellClassName: 'whitespace-nowrap',
-      cell: (row) => (
-        <div className="flex flex-nowrap items-center justify-end gap-1.5 whitespace-nowrap">
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() => setEditingPatient(row)}
-            aria-label={`Sửa hồ sơ ${row.patient_code}`}
-          >
-            <Pencil className="size-3.5" aria-hidden="true" />
-            Sửa
-          </Button>
-          <Button
-            variant="outline"
-            size="xs"
-            className="hover:border-[var(--status-error-border)] hover:bg-[var(--status-error-bg)] hover:text-[var(--status-error)]"
-            onClick={() => {
-              setDeleteError(null);
-              setDeletingPatient(row);
-            }}
-            aria-label={`Xóa hồ sơ ${row.patient_code}`}
-          >
-            <Trash2 className="size-3.5" aria-hidden="true" />
-            Xóa
-          </Button>
-          <Link
-            to={`/doctor/patients/${row.id}`}
-            className={buttonVariants({ variant: 'primary', size: 'xs' })}
-          >
-            Xem hồ sơ
-            <ArrowRight className="size-3.5" aria-hidden="true" />
-          </Link>
-        </div>
-      ),
+      cell: (row) => {
+        const caseCount = row.case_count ?? 0;
+        const hasCases = caseCount > 0;
+        return (
+          <div className="flex flex-nowrap items-center justify-end gap-1.5 whitespace-nowrap">
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => setEditingPatient(row)}
+              aria-label={`Sửa hồ sơ ${row.patient_code}`}
+            >
+              <Pencil className="size-3.5" aria-hidden="true" />
+              Sửa
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={hasCases}
+              title={
+                hasCases
+                  ? `Không thể xóa hồ sơ khi bệnh nhân đang có ${caseCount} ca chụp. Vui lòng xóa các ca chụp trước.`
+                  : undefined
+              }
+              className="hover:border-[var(--status-error-border)] hover:bg-[var(--status-error-bg)] hover:text-[var(--status-error)]"
+              onClick={() => {
+                setDeleteError(null);
+                setDeletingPatient(row);
+              }}
+              aria-label={`Xóa hồ sơ ${row.patient_code}`}
+            >
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              Xóa
+            </Button>
+            <Link
+              to={`/doctor/patients/${row.id}`}
+              className={buttonVariants({ variant: 'primary', size: 'xs' })}
+            >
+              Xem hồ sơ
+              <ArrowRight className="size-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        );
+      },
     },
   ];
 
@@ -367,7 +377,7 @@ export function PatientsListPage() {
         title="Xóa hồ sơ bệnh nhân?"
         description={
           deletingPatient
-            ? `Thao tác này sẽ xóa hồ sơ ${deletingPatient.full_name} (${deletingPatient.patient_code}), các ca chụp và toàn bộ tệp MRI/mask liên quan. Không thể hoàn tác.`
+            ? `Thao tác này sẽ xóa hồ sơ ${deletingPatient.full_name} (${deletingPatient.patient_code}). Chỉ có thể xóa hồ sơ khi bệnh nhân không còn ca chụp nào. Không thể hoàn tác.`
             : ''
         }
         confirmLabel="Xóa hồ sơ"

@@ -234,6 +234,23 @@ class PatientService:
                     message="Không thể xóa hồ sơ khi có tác vụ AI đang chờ hoặc đang chạy.",
                 )
 
+        if active_cases:
+            raise AppError(
+                status_code=409,
+                code="patient_has_cases",
+                message=(
+                    f"Không thể xóa hồ sơ bệnh nhân vì vẫn còn {len(active_cases)} ca chụp. "
+                    "Vui lòng xóa các ca chụp trước khi xóa hồ sơ."
+                ),
+                details=[
+                    {
+                        "field": "cases",
+                        "reason": f"Patient still has {len(active_cases)} active case(s)",
+                        "type": "patient_has_cases",
+                    }
+                ],
+            )
+
         now = datetime.now(UTC)
         patient.deleting_at = now
         patient.patient_code = f"deleted-{patient.id}"

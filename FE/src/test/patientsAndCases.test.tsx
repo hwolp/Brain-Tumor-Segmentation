@@ -375,7 +375,7 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     await user.click(screen.getByRole('button', { name: /Xóa hồ sơ/i }));
     const confirmDialog = screen.getByRole('alertdialog');
     expect(
-      within(confirmDialog).getByText(/toàn bộ tệp MRI\/mask liên quan/i),
+      within(confirmDialog).getByText(/không còn ca chụp nào/i),
     ).toBeInTheDocument();
     await user.click(
       within(confirmDialog).getByRole('button', { name: 'Xóa hồ sơ' }),
@@ -1925,5 +1925,287 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     expect(within(t2Slot).getByText(/req-dup-422/i)).toBeInTheDocument();
 
     xhrMock.restore();
+  });
+
+  it('disables delete patient button when patient has active cases and shows 409 patient_has_cases error inside dialog', async () => {
+    const user = userEvent.setup();
+    const patWithCases: PatientDto = {
+      id: 'pat-has-case',
+      patient_code: 'BN-HAS-CASE',
+      full_name: 'Bệnh nhân Đang Theo Dõi',
+      birth_year: 1979,
+      sex: 'male',
+      owner_id: FIXTURE_USERS.doctor.id,
+      case_count: 2,
+      created_at: '2026-05-01T00:00:00Z',
+      updated_at: '2026-05-01T00:00:00Z',
+    };
+    const patEmpty: PatientDto = {
+      id: 'pat-empty',
+      patient_code: 'BN-EMPTY',
+      full_name: 'Bệnh nhân Trống Ca',
+      birth_year: 1985,
+      sex: 'female',
+      owner_id: FIXTURE_USERS.doctor.id,
+      case_count: 0,
+      created_at: '2026-05-02T00:00:00Z',
+      updated_at: '2026-05-02T00:00:00Z',
+    };
+    const patRace: PatientDto = {
+      id: 'pat-race',
+      patient_code: 'BN-RACE-DEL',
+      full_name: 'Bệnh nhân Stale Delete',
+      birth_year: 1988,
+      sex: 'other',
+      owner_id: FIXTURE_USERS.doctor.id,
+      case_count: 0,
+      created_at: '2026-05-03T00:00:00Z',
+      updated_at: '2026-05-03T00:00:00Z',
+    };
+    const activeCase: CaseDto = {
+      id: 'case-pat-active-1',
+      patient_id: 'pat-has-case',
+      study_date: '2026-05-10',
+      notes: 'Ca đang theo dõi',
+      reference_volume_id: null,
+      readiness: 'missing_inputs',
+      is_inputs_locked: false,
+      can_run_inference: false,
+      blocking_reasons: [],
+      latest_mask_version_id: null,
+      created_at: '2026-05-10T00:00:00Z',
+      updated_at: '2026-05-10T00:00:00Z',
+    };
+    const serverConflictMsg =
+      'Không thể xóa hồ sơ bệnh nhân vì vẫn còn 1 ca chụp. Vui lòng xóa các ca chụp trước khi xóa hồ sơ.';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const health = createHealthResponse(url);
+      if (health) return health;
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/api/v1/patients?') && method === 'GET') {
+        return jsonResponse({
+          items: [patWithCases, patEmpty],
+          total: 2,
+          page: 1,
+          page_size: 20,
+        });
+      }
+      if (url.endsWith('/api/v1/patients/pat-has-case') && method === 'GET') {
+        return jsonResponse(patWithCases);
+      }
+      if (
+        url.endsWith('/api/v1/patients/pat-has-case/cases') &&
+        method === 'GET'
+      ) {
+        return jsonResponse({
+          items: [activeCase],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        });
+      }
+      if (url.endsWith('/api/v1/patients/pat-race') && method === 'GET') {
+        return jsonResponse(patRace);
+      }
+      if (
+        url.endsWith('/api/v1/patients/pat-race/cases') &&
+        method === 'GET'
+      ) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      if (url.endsWith('/api/v1/patients/pat-race') && method === 'DELETE') {
+        return errorResponse(
+          'patient_has_cases',
+          'req-pat-has-cases-409',
+          409,
+          serverConflictMsg,
+        );
+      }
+      return jsonResponse({});
+    });
+
+    // 1. PatientsListPage disables delete button when case_count > 0
+    const listView = renderAppAt(['/doctor/patients']);
+    const delWithCaseBtn = await screen.findByRole('button', {
+      name: 'Xóa hồ sơ BN-HAS-CASE',
+    });
+    const delEmptyBtn = screen.getByRole('button', {
+      name: 'Xóa hồ sơ BN-EMPTY',
+    });
+    expect(delWithCaseBtn).toBeDisabled();
+    expect(delWithCaseBtn.getAttribute('title')).toMatch(/2 ca chụp/i);
+    expect(delEmptyBtn).toBeEnabled();
+
+    // 2. Navigate to PatientDetailPage for pat-has-case -> "Xóa hồ sơ" disabled
+    const detailLink = screen
+      .getAllByRole('link', { name: /Xem hồ sơ/i })
+      .find((el) => el.getAttribute('href') === '/doctor/patients/pat-has-case');
+    expect(detailLink).toBeDefined();
+    await user.click(detailLink!);
+    const detailDeleteBtn = await screen.findByRole('button', {
+      name: /Xóa hồ sơ/i,
+    });
+    expect(detailDeleteBtn).toBeDisabled();
+    expect(detailDeleteBtn.getAttribute('title')).toMatch(/2 ca chụp/i);
+    listView.unmount();
+
+    // 3. Race fallback: 409 patient_has_cases shows server Vietnamese message inside dialog
+    renderAppAt(['/doctor/patients/pat-race']);
+    const raceDeleteBtn = await screen.findByRole('button', {
+      name: /Xóa hồ sơ/i,
+    });
+    expect(raceDeleteBtn).toBeEnabled();
+    await user.click(raceDeleteBtn);
+    const dialog = await screen.findByRole('alertdialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Xóa hồ sơ' }));
+    expect(await within(dialog).findByText(serverConflictMsg)).toBeInTheDocument();
+  });
+
+  it('disables delete case button when mask versions exist and shows 409 case_has_mask_versions error inside dialog', async () => {
+    const user = userEvent.setup();
+    const caseWithMask: CaseDto = {
+      id: 'case-with-mask',
+      patient_id: 'pat-1',
+      study_date: '2026-05-12',
+      notes: 'Ca đã phân đoạn',
+      reference_volume_id: 'vol-1',
+      readiness: 'ready',
+      is_inputs_locked: true,
+      can_run_inference: true,
+      blocking_reasons: [],
+      latest_mask_version_id: 'mv-guard-1',
+      created_at: '2026-05-12T00:00:00Z',
+      updated_at: '2026-05-12T00:00:00Z',
+    };
+    const caseStaleMask: CaseDto = {
+      id: 'case-stale-mask',
+      patient_id: 'pat-1',
+      study_date: '2026-05-13',
+      notes: 'Ca mới tạo mask ở tab khác',
+      reference_volume_id: null,
+      readiness: 'missing_inputs',
+      is_inputs_locked: false,
+      can_run_inference: false,
+      blocking_reasons: [],
+      latest_mask_version_id: null,
+      created_at: '2026-05-13T00:00:00Z',
+      updated_at: '2026-05-13T00:00:00Z',
+    };
+    const maskVersion = {
+      id: 'mv-guard-1',
+      case_id: 'case-with-mask',
+      version_number: 1,
+      source: 'ai' as const,
+      base_version_id: null,
+      reference_volume_id: 'vol-1',
+      file_id: 'file-mv-guard',
+      created_by: null,
+      created_by_name: null,
+      model_version_id: 'tda-seg-unet:v1',
+      job_id: 'job-1',
+      note: 'AI baseline',
+      label_voxel_counts: { '1': 10, '2': 20, '4': 5 },
+      label_volumes_mm3: { '1': 10, '2': 20, '4': 5 },
+      sha256: 'sha-mv-guard-1',
+      created_at: '2026-05-12T01:00:00Z',
+    };
+    const serverMaskConflictMsg =
+      'Không thể xóa ca chụp vì đã có 1 phiên bản mask phân đoạn.';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const health = createHealthResponse(url);
+      if (health) return health;
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.endsWith('/api/v1/cases/case-with-mask') && method === 'GET') {
+        return jsonResponse(caseWithMask);
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-with-mask/volumes') &&
+        method === 'GET'
+      ) {
+        return jsonResponse([]);
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-with-mask/jobs') &&
+        method === 'GET'
+      ) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-with-mask/mask-versions') &&
+        method === 'GET'
+      ) {
+        return jsonResponse({
+          items: [maskVersion],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        });
+      }
+      if (url.endsWith('/api/v1/cases/case-stale-mask') && method === 'GET') {
+        return jsonResponse(caseStaleMask);
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-stale-mask/volumes') &&
+        method === 'GET'
+      ) {
+        return jsonResponse([]);
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-stale-mask/jobs') &&
+        method === 'GET'
+      ) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-stale-mask/mask-versions') &&
+        method === 'GET'
+      ) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      if (
+        url.endsWith('/api/v1/cases/case-stale-mask') &&
+        method === 'DELETE'
+      ) {
+        return errorResponse(
+          'case_has_mask_versions',
+          'req-case-has-masks-409',
+          409,
+          serverMaskConflictMsg,
+        );
+      }
+      return jsonResponse({});
+    });
+
+    // 1. Case with mask version disables "Xóa ca chụp" button
+    const maskedView = renderAppAt(['/doctor/cases/case-with-mask']);
+    const delCaseBlockedBtn = await screen.findByRole('button', {
+      name: /Xóa ca chụp/i,
+    });
+    expect(delCaseBlockedBtn).toBeDisabled();
+    expect(delCaseBlockedBtn.getAttribute('title')).toMatch(
+      /1 phiên bản mask phân đoạn/i,
+    );
+    maskedView.unmount();
+
+    // 2. Stale UI race -> 409 case_has_mask_versions displays server Vietnamese error inside dialog
+    renderAppAt(['/doctor/cases/case-stale-mask']);
+    const delCaseStaleBtn = await screen.findByRole('button', {
+      name: /Xóa ca chụp/i,
+    });
+    expect(delCaseStaleBtn).toBeEnabled();
+    await user.click(delCaseStaleBtn);
+    const dialog = await screen.findByRole('alertdialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Xóa ca chụp' }),
+    );
+    expect(
+      await within(dialog).findByText(serverMaskConflictMsg),
+    ).toBeInTheDocument();
   });
 });
