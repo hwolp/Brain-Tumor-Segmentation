@@ -70,6 +70,7 @@ import {
 } from '@/shared/ui';
 import { CaseFormModal } from '@/features/patients/CaseFormModal';
 import { EditMaskNoteModal } from '@/features/viewer/MaskSaveModals';
+import { prefetchCaseViewerAssets } from '@/features/viewer/viewerPrefetch';
 import {
   formatJobErrorReason,
   formatJobStage,
@@ -571,6 +572,33 @@ export function CaseDetailPage() {
     (v) => v.validation_status === 'valid',
   );
   const hasValidVolume = validVolumes.length > 0;
+  const preferredViewerVolume = volumesByModality.flair ?? validVolumes[0] ?? null;
+  const latestViewerMask = data?.maskVersions?.[0] ?? null;
+
+  const prefetchViewerForMaskVersion = React.useCallback(
+    (maskVersionId?: string | null) => {
+      if (!id || !preferredViewerVolume) return;
+      const targetMask = maskVersionId
+        ? (data?.maskVersions.find((item) => item.id === maskVersionId) ??
+          latestViewerMask)
+        : latestViewerMask;
+      prefetchCaseViewerAssets({
+        userId: user?.id,
+        caseId: id,
+        volume: preferredViewerVolume,
+        maskVersion: targetMask,
+        fixtureMode,
+      });
+    },
+    [
+      id,
+      user?.id,
+      preferredViewerVolume,
+      latestViewerMask,
+      data?.maskVersions,
+      fixtureMode,
+    ],
+  );
   const canRunInference = Boolean(
     data &&
       data.caseData.readiness === 'ready' &&
@@ -1349,6 +1377,8 @@ export function CaseDetailPage() {
             {hasValidVolume ? (
               <Link
                 to={`/doctor/cases/${id}/viewer`}
+                onMouseEnter={() => prefetchViewerForMaskVersion(null)}
+                onFocus={() => prefetchViewerForMaskVersion(null)}
                 className={buttonVariants({ variant: 'primary', size: 'sm' })}
               >
                 <Eye className="size-4" aria-hidden="true" />
@@ -1710,6 +1740,16 @@ export function CaseDetailPage() {
                   {latestJob.result_mask_version_id && (
                     <Link
                       to={`/doctor/cases/${id}/viewer?version=${encodeURIComponent(latestJob.result_mask_version_id)}`}
+                      onMouseEnter={() =>
+                        prefetchViewerForMaskVersion(
+                          latestJob.result_mask_version_id,
+                        )
+                      }
+                      onFocus={() =>
+                        prefetchViewerForMaskVersion(
+                          latestJob.result_mask_version_id,
+                        )
+                      }
                       className={buttonVariants({
                         variant: 'outline',
                         size: 'sm',
@@ -1780,6 +1820,16 @@ export function CaseDetailPage() {
                               {oldJob.result_mask_version_id && (
                                 <Link
                                   to={`/doctor/cases/${id}/viewer?version=${encodeURIComponent(oldJob.result_mask_version_id)}`}
+                                  onMouseEnter={() =>
+                                    prefetchViewerForMaskVersion(
+                                      oldJob.result_mask_version_id,
+                                    )
+                                  }
+                                  onFocus={() =>
+                                    prefetchViewerForMaskVersion(
+                                      oldJob.result_mask_version_id,
+                                    )
+                                  }
                                   className={buttonVariants({
                                     variant: 'outline',
                                     size: 'sm',
@@ -1841,6 +1891,12 @@ export function CaseDetailPage() {
                           {hasValidVolume && (
                             <Link
                               to={`/doctor/cases/${id}/viewer?version=${encodeURIComponent(ver.id)}`}
+                              onMouseEnter={() =>
+                                prefetchViewerForMaskVersion(ver.id)
+                              }
+                              onFocus={() =>
+                                prefetchViewerForMaskVersion(ver.id)
+                              }
                               className={buttonVariants({
                                 variant: 'outline',
                                 size: 'sm',

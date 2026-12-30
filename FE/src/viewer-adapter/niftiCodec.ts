@@ -13,6 +13,22 @@ export interface ParsedNiftiVolume {
   data: Float32Array;
 }
 
+export interface ParsedNiftiMaskVolume {
+  shape: [number, number, number];
+  spacingMm: [number, number, number];
+  affine: number[][];
+  datatype: number;
+  bitpix: number;
+  sclSlope: number;
+  sclInter: number;
+  qformCode: number;
+  sformCode: number;
+  data: Uint8Array;
+}
+
+const HOST_LITTLE_ENDIAN =
+  new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+
 const NIFTI_HEADER_SIZE = 348;
 const NIFTI_VOX_OFFSET = 352;
 
@@ -43,6 +59,10 @@ async function readStreamToUint8Array(
       chunks.push(value);
       totalLength += value.byteLength;
     }
+  }
+
+  if (chunks.length === 1) {
+    return chunks[0]!;
   }
 
   const result = new Uint8Array(totalLength);
@@ -101,11 +121,17 @@ export async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream !== 'undefined') {
     try {
       const ds = new DecompressionStream('gzip');
-      const writer = ds.writable.getWriter();
-      const copy = new Uint8Array(data.byteLength);
-      copy.set(data);
-      void writer.write(copy).then(() => writer.close());
-      return await readStreamToUint8Array(ds.readable);
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(data);
+          controller.close();
+        },
+      });
+      return await readStreamToUint8Array(
+        source.pipeThrough(
+          ds as unknown as TransformStream<Uint8Array, Uint8Array>,
+        ),
+      );
     } catch {
       // Fallback to Node zlib below if Web stream fails in JSDOM
     }
@@ -281,15 +307,134 @@ function affineToQuaternion(affine: number[][]): {
   };
 }
 
-export async function parseNiftiVolume(
-  input: ArrayBuffer | Uint8Array,
-): Promise<ParsedNiftiVolume> {
-  const rawBytes =
-    input instanceof Uint8Array ? input : new Uint8Array(input);
-  const bytes = isGzipped(rawBytes)
-    ? await gzipDecompress(rawBytes)
-    : rawBytes;
+interface ParsedNiftiHeaderInfo {
+  view: DataView;
+  littleEndian: boolean;
+  shape: [number, number, number];
+  spacingMm: [number, number, number];
+  affine: number[][];
+  datatype: number;
+  bitpix: number;
+  voxOffset: number;
+  sclSlope: number;
+  sclInter: number;
+  qformCode: number;
+  sformCode: number;
+  totalVoxels: number;
+  bytesPerVoxel: number;
+}
 
+function getBytesPerVoxel(datatype: number): number {
+  if (datatype === DT_UINT8 || datatype === DT_INT8) return 1;
+  if (datatype === DT_INT16 || datatype === DT_UINT16) return 2;
+  if (datatype === DT_FLOAT64) return 8;
+  return 4;
+}
+
+function readVoxelFromDataView(
+  view: DataView,
+  bytePos: number,
+  datatype: number,
+  littleEndian: boolean,
+): number {
+  switch (datatype) {
+    case DT_UINT8:
+      return view.getUint8(bytePos);
+    case DT_INT8:
+      return view.getInt8(bytePos);
+    case DT_INT16:
+      return view.getInt16(bytePos, littleEndian);
+    case DT_UINT16:
+      return view.getUint16(bytePos, littleEndian);
+    case DT_INT32:
+      return view.getInt32(bytePos, littleEndian);
+    case DT_UINT32:
+      return view.getUint32(bytePos, littleEndian);
+    case DT_FLOAT32:
+      return view.getFloat32(bytePos, littleEndian);
+    case DT_FLOAT64:
+      return view.getFloat64(bytePos, littleEndian);
+    default:
+      throw new Error(`Không hỗ trợ kiểu dữ liệu NIfTI datatype=${datatype}.`);
+  }
+}
+
+function getTypedArrayView(
+  bytes: Uint8Array,
+  voxOffset: number,
+  datatype: number,
+  totalVoxels: number,
+):
+  | {
+      arr:
+        | Uint8Array
+        | Int8Array
+        | Int16Array
+        | Uint16Array
+        | Int32Array
+        | Uint32Array
+        | Float32Array
+        | Float64Array;
+      isFloat: boolean;
+      intRange: [number, number] | null;
+    }
+  | null {
+  const byteOffset = bytes.byteOffset + voxOffset;
+  switch (datatype) {
+    case DT_UINT8:
+      return {
+        arr: new Uint8Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: false,
+        intRange: [0, 255],
+      };
+    case DT_INT8:
+      return {
+        arr: new Int8Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: false,
+        intRange: [-128, 127],
+      };
+    case DT_INT16:
+      return {
+        arr: new Int16Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: false,
+        intRange: [-32768, 32767],
+      };
+    case DT_UINT16:
+      return {
+        arr: new Uint16Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: false,
+        intRange: [0, 65535],
+      };
+    case DT_INT32:
+      return {
+        arr: new Int32Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: false,
+        intRange: [-2147483648, 2147483647],
+      };
+    case DT_UINT32:
+      return {
+        arr: new Uint32Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: false,
+        intRange: [0, 4294967295],
+      };
+    case DT_FLOAT32:
+      return {
+        arr: new Float32Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: true,
+        intRange: null,
+      };
+    case DT_FLOAT64:
+      return {
+        arr: new Float64Array(bytes.buffer, byteOffset, totalVoxels),
+        isFloat: true,
+        intRange: null,
+      };
+    default:
+      return null;
+  }
+}
+
+function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeaderInfo {
   if (bytes.byteLength < NIFTI_HEADER_SIZE) {
     throw new Error('Tệp NIfTI không hợp lệ: kích thước header nhỏ hơn 348 byte.');
   }
@@ -475,60 +620,223 @@ export async function parseNiftiVolume(
   }
 
   const totalVoxels = nx * ny * nz;
-  const data = new Float32Array(totalVoxels);
-
-  const bytesPerVoxel =
-    datatype === DT_UINT8 || datatype === DT_INT8
-      ? 1
-      : datatype === DT_INT16 || datatype === DT_UINT16
-        ? 2
-        : datatype === DT_FLOAT64
-          ? 8
-          : 4;
+  const bytesPerVoxel = getBytesPerVoxel(datatype);
 
   if (voxOffset + totalVoxels * bytesPerVoxel > bytes.byteLength) {
     throw new Error('Dữ liệu voxel NIfTI không đủ kích thước theo shape khai báo.');
   }
 
-  for (let i = 0; i < totalVoxels; i += 1) {
-    const bytePos = voxOffset + i * bytesPerVoxel;
-    let rawVal = 0;
-    switch (datatype) {
-      case DT_UINT8:
-        rawVal = view.getUint8(bytePos);
-        break;
-      case DT_INT8:
-        rawVal = view.getInt8(bytePos);
-        break;
-      case DT_INT16:
-        rawVal = view.getInt16(bytePos, littleEndian);
-        break;
-      case DT_UINT16:
-        rawVal = view.getUint16(bytePos, littleEndian);
-        break;
-      case DT_INT32:
-        rawVal = view.getInt32(bytePos, littleEndian);
-        break;
-      case DT_UINT32:
-        rawVal = view.getUint32(bytePos, littleEndian);
-        break;
-      case DT_FLOAT32:
-        rawVal = view.getFloat32(bytePos, littleEndian);
-        break;
-      case DT_FLOAT64:
-        rawVal = view.getFloat64(bytePos, littleEndian);
-        break;
-      default:
-        throw new Error(`Không hỗ trợ kiểu dữ liệu NIfTI datatype=${datatype}.`);
+  return {
+    view,
+    littleEndian,
+    shape,
+    spacingMm,
+    affine,
+    datatype,
+    bitpix,
+    voxOffset,
+    sclSlope,
+    sclInter,
+    qformCode,
+    sformCode,
+    totalVoxels,
+    bytesPerVoxel,
+  };
+}
+
+export async function parseNiftiVolume(
+  input: ArrayBuffer | Uint8Array,
+): Promise<ParsedNiftiVolume> {
+  const rawBytes =
+    input instanceof Uint8Array ? input : new Uint8Array(input);
+  const bytes = isGzipped(rawBytes)
+    ? await gzipDecompress(rawBytes)
+    : rawBytes;
+
+  const hdr = parseNiftiHeader(bytes);
+  const {
+    view,
+    littleEndian,
+    shape,
+    spacingMm,
+    affine,
+    datatype,
+    bitpix,
+    voxOffset,
+    sclSlope,
+    sclInter,
+    qformCode,
+    sformCode,
+    totalVoxels,
+    bytesPerVoxel,
+  } = hdr;
+
+  const data = new Float32Array(totalVoxels);
+  const sameEndian = littleEndian === HOST_LITTLE_ENDIAN;
+  const identityScale = sclSlope === 1 && sclInter === 0;
+  const isAligned = (bytes.byteOffset + voxOffset) % bytesPerVoxel === 0;
+  const typedView =
+    sameEndian && isAligned
+      ? getTypedArrayView(bytes, voxOffset, datatype, totalVoxels)
+      : null;
+
+  if (typedView) {
+    const { arr, isFloat, intRange } = typedView;
+    if (!isFloat) {
+      if (identityScale) {
+        data.set(arr);
+      } else {
+        const endpointsFinite =
+          intRange !== null &&
+          Number.isFinite(intRange[0] * sclSlope + sclInter) &&
+          Number.isFinite(intRange[1] * sclSlope + sclInter);
+        if (endpointsFinite) {
+          for (let i = 0; i < totalVoxels; i += 1) {
+            data[i] = arr[i]! * sclSlope + sclInter;
+          }
+        } else {
+          for (let i = 0; i < totalVoxels; i += 1) {
+            const scaledVal = arr[i]! * sclSlope + sclInter;
+            if (!Number.isFinite(scaledVal)) {
+              throw new Error('Dữ liệu voxel NIfTI sau quy đổi chứa giá trị không hữu hạn.');
+            }
+            data[i] = scaledVal;
+          }
+        }
+      }
+    } else if (identityScale) {
+      for (let i = 0; i < totalVoxels; i += 1) {
+        const v = arr[i]!;
+        if (!Number.isFinite(v)) {
+          throw new Error('Dữ liệu voxel NIfTI chứa giá trị NaN hoặc Infinity không hợp lệ.');
+        }
+        data[i] = v;
+      }
+    } else {
+      for (let i = 0; i < totalVoxels; i += 1) {
+        const v = arr[i]!;
+        if (!Number.isFinite(v)) {
+          throw new Error('Dữ liệu voxel NIfTI chứa giá trị NaN hoặc Infinity không hợp lệ.');
+        }
+        const scaledVal = v * sclSlope + sclInter;
+        if (!Number.isFinite(scaledVal)) {
+          throw new Error('Dữ liệu voxel NIfTI sau quy đổi chứa giá trị không hữu hạn.');
+        }
+        data[i] = scaledVal;
+      }
     }
-    if (!Number.isFinite(rawVal)) {
-      throw new Error('Dữ liệu voxel NIfTI chứa giá trị NaN hoặc Infinity không hợp lệ.');
+  } else {
+    for (let i = 0; i < totalVoxels; i += 1) {
+      const bytePos = voxOffset + i * bytesPerVoxel;
+      const rawVal = readVoxelFromDataView(view, bytePos, datatype, littleEndian);
+      if (!Number.isFinite(rawVal)) {
+        throw new Error('Dữ liệu voxel NIfTI chứa giá trị NaN hoặc Infinity không hợp lệ.');
+      }
+      const scaledVal = rawVal * sclSlope + sclInter;
+      if (!Number.isFinite(scaledVal)) {
+        throw new Error('Dữ liệu voxel NIfTI sau quy đổi chứa giá trị không hữu hạn.');
+      }
+      data[i] = scaledVal;
     }
-    const scaledVal = rawVal * sclSlope + sclInter;
-    if (!Number.isFinite(scaledVal)) {
-      throw new Error('Dữ liệu voxel NIfTI sau quy đổi chứa giá trị không hữu hạn.');
+  }
+
+  return {
+    shape,
+    spacingMm,
+    affine,
+    datatype,
+    bitpix,
+    sclSlope,
+    sclInter,
+    qformCode,
+    sformCode,
+    data,
+  };
+}
+
+function assertValidMaskValue(scaledVal: number, index: number): void {
+  if (scaledVal !== 0 && scaledVal !== 1 && scaledVal !== 2 && scaledVal !== 4) {
+    throw new Error(
+      `Giá trị voxel mask không hợp lệ tại vị trí ${index}: ${String(scaledVal)} (chỉ chấp nhận số nguyên hữu hạn thuộc {0, 1, 2, 4}).`,
+    );
+  }
+}
+
+/**
+ * Giải mã trực tiếp tệp NIfTI mask về Uint8Array {0, 1, 2, 4}, bỏ qua cấp phát Float32Array trung gian.
+ */
+export async function parseNiftiMaskVolume(
+  input: ArrayBuffer | Uint8Array,
+): Promise<ParsedNiftiMaskVolume> {
+  const rawBytes =
+    input instanceof Uint8Array ? input : new Uint8Array(input);
+  const bytes = isGzipped(rawBytes)
+    ? await gzipDecompress(rawBytes)
+    : rawBytes;
+
+  const hdr = parseNiftiHeader(bytes);
+  const {
+    view,
+    littleEndian,
+    shape,
+    spacingMm,
+    affine,
+    datatype,
+    bitpix,
+    voxOffset,
+    sclSlope,
+    sclInter,
+    qformCode,
+    sformCode,
+    totalVoxels,
+    bytesPerVoxel,
+  } = hdr;
+
+  const data = new Uint8Array(totalVoxels);
+  const sameEndian = littleEndian === HOST_LITTLE_ENDIAN;
+  const identityScale = sclSlope === 1 && sclInter === 0;
+  const isAligned = (bytes.byteOffset + voxOffset) % bytesPerVoxel === 0;
+
+  if (datatype === DT_UINT8 && identityScale) {
+    const src = new Uint8Array(bytes.buffer, bytes.byteOffset + voxOffset, totalVoxels);
+    for (let i = 0; i < totalVoxels; i += 1) {
+      assertValidMaskValue(src[i]!, i);
     }
-    data[i] = scaledVal;
+    data.set(src);
+  } else {
+    const typedView =
+      sameEndian && isAligned
+        ? getTypedArrayView(bytes, voxOffset, datatype, totalVoxels)
+        : null;
+    if (typedView) {
+      const { arr, isFloat } = typedView;
+      for (let i = 0; i < totalVoxels; i += 1) {
+        const rawVal = arr[i]!;
+        if (isFloat && !Number.isFinite(rawVal)) {
+          throw new Error('Dữ liệu voxel NIfTI chứa giá trị NaN hoặc Infinity không hợp lệ.');
+        }
+        const scaledVal = identityScale ? rawVal : rawVal * sclSlope + sclInter;
+        if (!Number.isFinite(scaledVal)) {
+          throw new Error('Dữ liệu voxel NIfTI sau quy đổi chứa giá trị không hữu hạn.');
+        }
+        assertValidMaskValue(scaledVal, i);
+        data[i] = scaledVal;
+      }
+    } else {
+      for (let i = 0; i < totalVoxels; i += 1) {
+        const bytePos = voxOffset + i * bytesPerVoxel;
+        const rawVal = readVoxelFromDataView(view, bytePos, datatype, littleEndian);
+        if (!Number.isFinite(rawVal)) {
+          throw new Error('Dữ liệu voxel NIfTI chứa giá trị NaN hoặc Infinity không hợp lệ.');
+        }
+        const scaledVal = rawVal * sclSlope + sclInter;
+        if (!Number.isFinite(scaledVal)) {
+          throw new Error('Dữ liệu voxel NIfTI sau quy đổi chứa giá trị không hữu hạn.');
+        }
+        assertValidMaskValue(scaledVal, i);
+        data[i] = scaledVal;
+      }
+    }
   }
 
   return {

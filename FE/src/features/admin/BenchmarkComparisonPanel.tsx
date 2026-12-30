@@ -15,7 +15,8 @@ import {
 import { Alert, Button, StatusBadge } from '@/shared/ui';
 import {
   clampSliceIndex,
-  parseNiftiVolume,
+  parseNiftiMaskVolumeInWorker,
+  parseNiftiVolumeInWorker,
   resolvePlaneAxes,
   type SlicePlaneType,
 } from '@/viewer-adapter';
@@ -41,14 +42,6 @@ function formatDurationMs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
   if (ms < 1000) return `${ms} ms`;
   return `${(ms / 1000).toFixed(2)} s`;
-}
-
-function toUint8Mask(data: Float32Array): Uint8Array {
-  const out = new Uint8Array(data.length);
-  for (let i = 0; i < data.length; i += 1) {
-    out[i] = Math.max(0, Math.min(255, Math.round(data[i] ?? 0)));
-  }
-  return out;
 }
 
 function clampedDisplay(sliceIndex: number, total: number): number {
@@ -144,7 +137,7 @@ export function BenchmarkComparisonPanel({
               modality,
               { fixtureMode },
             );
-            const parsedMod = await parseNiftiVolume(modRaw);
+            const parsedMod = await parseNiftiVolumeInWorker(modRaw);
             setBuffers((prev) =>
               prev && prev.benchmarkId === detail.id
                 ? { ...prev, [modality]: parsedMod.data }
@@ -162,9 +155,9 @@ export function BenchmarkComparisonPanel({
         ]);
 
         const [mriParsed, gtParsed, predParsed] = await Promise.all([
-          parseNiftiVolume(mriRaw),
-          parseNiftiVolume(gtRaw),
-          parseNiftiVolume(predRaw),
+          parseNiftiVolumeInWorker(mriRaw),
+          parseNiftiMaskVolumeInWorker(gtRaw),
+          parseNiftiMaskVolumeInWorker(predRaw),
         ]);
 
         setBuffers({
@@ -175,8 +168,8 @@ export function BenchmarkComparisonPanel({
           t1ce: modality === 't1ce' ? mriParsed.data : null,
           t1: modality === 't1' ? mriParsed.data : null,
           t2: modality === 't2' ? mriParsed.data : null,
-          gtMask: toUint8Mask(gtParsed.data),
-          predMask: toUint8Mask(predParsed.data),
+          gtMask: gtParsed.data,
+          predMask: predParsed.data,
         });
         setShowVisual(true);
       } catch (err) {

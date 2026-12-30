@@ -81,8 +81,14 @@ import {
   findNextMaskSlice,
   getAdjacentSliceIndices,
   getAxialSliceCount,
+  getCachedMaskVolume,
+  getCachedMriVolume,
+  getOrLoadMaskVolume,
+  getOrLoadMriVolume,
   interpolateDisplayStroke,
+  parseNiftiMaskVolumeInWorker,
   parseNiftiVolume,
+  parseNiftiVolumeInWorker,
   parsedVolumeToUint8Mask,
   planeDisplayPointToVoxelCoord,
   resolveAxialSliceAxes,
@@ -91,6 +97,7 @@ import {
   toOneBasedSlice,
   toZeroBasedSlice,
   useViewerStore,
+  type ParsedNiftiMaskVolume,
   type SlicePlaneType,
   type ViewerLayoutMode,
   type VolumeGeometry,
@@ -935,24 +942,79 @@ export function ViewerWorkspacePage() {
       };
     }
 
-    const hasCachedMriForModality =
+    const mriKeyParams = {
+      userId: user?.id,
+      caseId: id,
+      fileId: volToFetch.file_id,
+      sha256: volToFetch.sha256,
+    };
+
+    const hasCachedMriInRef =
       mriCacheMetaRef.current.fileIds[volToFetch.modality] ===
         volToFetch.file_id &&
       mriBuffersRef.current[volToFetch.modality] !== null;
-    const needMriLoad = !hasCachedMriForModality;
+
+    if (!hasCachedMriInRef) {
+      const ramHitMri = getCachedMriVolume(mriKeyParams);
+      if (ramHitMri) {
+        mriBuffersRef.current = {
+          ...mriBuffersRef.current,
+          [volToFetch.modality]: ramHitMri.data,
+        };
+        mriCacheMetaRef.current = {
+          caseId: id,
+          shapeKey: ramHitMri.shape.join('x'),
+          fileIds: {
+            ...mriCacheMetaRef.current.fileIds,
+            [volToFetch.modality]: volToFetch.file_id,
+          },
+          parsedShape: ramHitMri.shape,
+          parsedAffine: ramHitMri.affine,
+        };
+      }
+    }
+
+    const needMriLoad = !(
+      mriCacheMetaRef.current.fileIds[volToFetch.modality] ===
+        volToFetch.file_id &&
+      mriBuffersRef.current[volToFetch.modality] !== null
+    );
+
+    const maskKeyParams = selectedVersion
+      ? {
+          userId: user?.id,
+          caseId: id,
+          fileId: selectedVersion.file_id,
+          sha256: selectedVersion.sha256,
+        }
+      : null;
 
     if (!needMriLoad && !needMaskLoad) {
+      const activeShapeSynced =
+        mriCacheMetaRef.current.parsedShape ?? volumeGeometry.shape;
+      const activeAffineSynced =
+        mriCacheMetaRef.current.parsedAffine ?? volumeGeometry.affine;
+      const activeSlice = syncCrosshairForLoadedVolume(
+        activeShapeSynced,
+        activeAffineSynced,
+      );
+      syncStoreFromEngine(activeSlice);
       setVolumeLoadError(null);
       setVolumeLoadStatus('ready');
       setRenderRevision((v) => v + 1);
       return;
     }
 
+    const cachedMaskSync =
+      needMaskLoad && maskKeyParams ? getCachedMaskVolume(maskKeyParams) : null;
+
     const abortController = new AbortController();
     let cancelled = false;
 
     const loadLiveData = async () => {
-      setVolumeLoadStatus('loading');
+      if (needMriLoad || !cachedMaskSync) {
+        setVolumeLoadStatus('loading');
+      }
       setVolumeLoadError(null);
 
       try {
@@ -961,52 +1023,98 @@ export function ViewerWorkspacePage() {
         let mriAffine: number[][] =
           mriCacheMetaRef.current.parsedAffine ?? volumeGeometry.affine;
 
-        if (needMriLoad) {
-          const mriArrayBuf = await downloadProtectedFileBuffer(
-            volToFetch.file_id,
-            {
-              signal: abortController.signal,
-              fixtureMode: false,
-            },
-          );
-          const parsedMri = await parseNiftiVolume(mriArrayBuf);
-          if (cancelled) return;
+        // P0-2 + P1: Tải & giải mã MRI + Mask + Metadata SONG SONG, hiển thị MRI ngay khi MRI xong
+        const mriTask: Promise<void> = needMriLoad
+          ? getOrLoadMriVolume(
+              mriKeyParams,
+              async (sig) => {
+                const mriArrayBuf = await downloadProtectedFileBuffer(
+                  volToFetch.file_id,
+                  {
+                    signal: sig,
+                    fixtureMode: false,
+                  },
+                );
+                return parseNiftiVolumeInWorker(mriArrayBuf, { signal: sig });
+              },
+              { signal: abortController.signal },
+            ).then((parsedMri) => {
+              if (cancelled) return;
+              mriBuffersRef.current = {
+                ...mriBuffersRef.current,
+                [volToFetch.modality]: parsedMri.data,
+              };
+              mriCacheMetaRef.current = {
+                caseId: id,
+                shapeKey: parsedMri.shape.join('x'),
+                fileIds: {
+                  ...mriCacheMetaRef.current.fileIds,
+                  [volToFetch.modality]: volToFetch.file_id,
+                },
+                parsedShape: parsedMri.shape,
+                parsedAffine: parsedMri.affine,
+              };
+              mriShape = parsedMri.shape;
+              mriAffine = parsedMri.affine;
+              syncCrosshairForLoadedVolume(mriShape, mriAffine);
+              setRenderRevision((v) => v + 1);
+            })
+          : Promise.resolve();
 
-          mriBuffersRef.current = {
-            ...mriBuffersRef.current,
-            [volToFetch.modality]: parsedMri.data,
-          };
-          mriCacheMetaRef.current = {
-            caseId: id,
-            shapeKey: parsedMri.shape.join('x'),
-            fileIds: {
-              ...mriCacheMetaRef.current.fileIds,
-              [volToFetch.modality]: volToFetch.file_id,
-            },
-            parsedShape: parsedMri.shape,
-            parsedAffine: parsedMri.affine,
-          };
-          mriShape = parsedMri.shape;
-          mriAffine = parsedMri.affine;
-        }
+        const maskTask: Promise<{
+          parsedMask: ParsedNiftiMaskVolume | null;
+          meta: MaskVersionMetadataDto | null;
+        }> =
+          needMaskLoad && selectedVersion && maskKeyParams
+            ? Promise.all([
+                (cachedMaskSync
+                  ? Promise.resolve(cachedMaskSync)
+                  : getOrLoadMaskVolume(
+                      maskKeyParams,
+                      async (sig) => {
+                        const maskArrayBuf = await downloadProtectedFileBuffer(
+                          selectedVersion.file_id,
+                          {
+                            signal: sig,
+                            fixtureMode: false,
+                          },
+                        );
+                        if (maskArrayBuf.byteLength === 0) {
+                          return {
+                            shape: mriShape,
+                            spacingMm: volumeGeometry.spacingMm,
+                            affine: mriAffine,
+                            datatype: 2,
+                            bitpix: 8,
+                            sclSlope: 1,
+                            sclInter: 0,
+                            qformCode: 1,
+                            sformCode: 1,
+                            data: createEmptyMaskBuffer(mriShape),
+                          };
+                        }
+                        return parseNiftiMaskVolumeInWorker(maskArrayBuf, {
+                          signal: sig,
+                        });
+                      },
+                      { signal: abortController.signal },
+                    )) as Promise<ParsedNiftiMaskVolume>,
+                fetchMaskVersionMetadata(selectedVersion.id, {
+                  signal: abortController.signal,
+                  fixtureMode: false,
+                }).catch(() => null),
+              ]).then(([parsedMask, meta]) => ({ parsedMask, meta }))
+            : Promise.resolve({ parsedMask: null, meta: null });
+
+        const [, maskResult] = await Promise.all([mriTask, maskTask]);
+        if (cancelled) return;
 
         if (needMaskLoad) {
           let maskArr = createEmptyMaskBuffer(mriShape);
           if (selectedVersion) {
-            const [maskArrayBuf, meta] = await Promise.all([
-              downloadProtectedFileBuffer(selectedVersion.file_id, {
-                signal: abortController.signal,
-                fixtureMode: false,
-              }),
-              fetchMaskVersionMetadata(selectedVersion.id, {
-                signal: abortController.signal,
-                fixtureMode: false,
-              }).catch(() => null),
-            ]);
-            if (cancelled) return;
-            setVersionMetadata(meta);
-            if (maskArrayBuf.byteLength > 0) {
-              const parsedMask = await parseNiftiVolume(maskArrayBuf);
+            setVersionMetadata(maskResult.meta);
+            const parsedMask = maskResult.parsedMask;
+            if (parsedMask) {
               if (
                 parsedMask.shape[0] !== mriShape[0] ||
                 parsedMask.shape[1] !== mriShape[1] ||
@@ -1016,7 +1124,7 @@ export function ViewerWorkspacePage() {
                   'Kích thước lưới mask không khớp với khối ảnh MRI tham chiếu.',
                 );
               }
-              maskArr = parsedVolumeToUint8Mask(parsedMask);
+              maskArr = new Uint8Array(parsedMask.data);
             }
           } else {
             setVersionMetadata(null);
@@ -1050,6 +1158,7 @@ export function ViewerWorkspacePage() {
     };
   }, [
     id,
+    user?.id,
     caseQuery.data,
     isAccessOrNotFoundError,
     volumeGeometry?.shape[0],
@@ -1068,6 +1177,88 @@ export function ViewerWorkspacePage() {
     setActiveVersionId,
     syncCrosshairForLoadedVolume,
     syncStoreFromEngine,
+  ]);
+
+  // Nạp đón đầu các xung MRI còn lại ở chế độ nền sau khi Viewer đã mở xong
+  React.useEffect(() => {
+    if (
+      volumeLoadStatus !== 'ready' ||
+      fixtureMode ||
+      isAccessOrNotFoundError ||
+      !caseQuery.data
+    ) {
+      return;
+    }
+    const activeMod = (activeVolume ?? referenceVolume)?.modality ?? modality;
+    const siblingVolumes = caseQuery.data.volumes.filter(
+      (v) =>
+        (!v.validation_status || v.validation_status === 'valid') &&
+        v.modality !== activeMod,
+    );
+    if (siblingVolumes.length === 0) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        for (const vol of siblingVolumes) {
+          if (cancelled || controller.signal.aborted) break;
+          if (mriBuffersRef.current[vol.modality] !== null) continue;
+          const keyParams = {
+            userId: user?.id,
+            caseId: id,
+            fileId: vol.file_id,
+            sha256: vol.sha256,
+          };
+          if (getCachedMriVolume(keyParams) !== null) continue;
+          try {
+            const parsed = await getOrLoadMriVolume(
+              keyParams,
+              async (sig) => {
+                const buf = await downloadProtectedFileBuffer(vol.file_id, {
+                  signal: sig,
+                  fixtureMode: false,
+                });
+                return parseNiftiVolumeInWorker(buf, { signal: sig });
+              },
+              { signal: controller.signal },
+            );
+            if (!cancelled && mriCacheMetaRef.current.caseId === id) {
+              mriBuffersRef.current = {
+                ...mriBuffersRef.current,
+                [vol.modality]: parsed.data,
+              };
+              mriCacheMetaRef.current = {
+                ...mriCacheMetaRef.current,
+                fileIds: {
+                  ...mriCacheMetaRef.current.fileIds,
+                  [vol.modality]: vol.file_id,
+                },
+              };
+            }
+          } catch {
+            if (cancelled || controller.signal.aborted) break;
+          }
+        }
+      })();
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    id,
+    user?.id,
+    volumeLoadStatus,
+    fixtureMode,
+    isAccessOrNotFoundError,
+    caseQuery.data,
+    activeVolume,
+    referenceVolume,
+    modality,
   ]);
 
   // Dọn dẹp buffer, tracked object URLs & reset viewer state khi unmount hoặc đổi ca
