@@ -1675,7 +1675,7 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
         return jsonResponse({
           accepting_jobs: true,
           worker_online: true,
-          active_model_id: 'tda-resnet34-4mri-film:v2-ep12',
+          active_model_id: 'tda-resnet34-4mri-film:v2-ep21',
           required_modalities: ['flair', 't1ce', 't1', 't2'],
           updated_at: '2026-05-15T00:00:00Z',
         });

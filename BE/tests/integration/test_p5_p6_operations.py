@@ -38,7 +38,7 @@ from app.services.inference_job_service import reap_expired_attempts
 _HASHER = PasswordHasher()
 _PASSWORD = "P5P6Integration123!"
 _WORKER_TOKEN = "p5-p6-test-worker-token"
-_MODEL_VERSION = "tda-resnet34-4mri-film:v2-ep12"
+_MODEL_VERSION = "tda-resnet34-4mri-film:v2-ep21"
 _CASE_SHAPE = (240, 240, 155)
 _CASE_AFFINE: list[list[float]] = [
     [1.0, 0.0, 0.0, -120.0],

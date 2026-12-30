@@ -1,10 +1,10 @@
 {
   "model_id": "tda-resnet34-4mri-film",
-  "display_name": "TDA-ResNet34-FiLM V2 (4 MRI + 4 TDA)",
-  "version": "v2-ep12",
+  "display_name": "TDA-FiLM-ResUNet (4 MRI + 4 PI)",
+  "version": "v2-ep21",
   "pipeline_version": "tda-resnet34-4mri-film-2d-v2",
   "verification_status": "verified",
-  "checkpoint_sha256": "97cfbab59037dcb5152358abeaf969f47602b4ed65cb73dd37a8443fac0e29c6",
+  "checkpoint_sha256": "29536321019a4d04194c692cf9ffa8b3b193414478a20dc4feed30160c3759c3",
   "checkpoint_env_var": "MODEL_CHECKPOINT_PATH",
   "default_checkpoint_path": "D:/Nam4/Ky1/PBL6/Demo2/outputs/resnet34_film_v2_live/best_tc_et.pt",
   "architecture": {
@@ -158,17 +158,17 @@
     "notebook": "D:/Nam4/Ky1/PBL6/Demo2/TDA_SegUNet_ResNet34_4MRI_FiLM_V2.ipynb",
     "preprocessing_module": "D:/Nam4/Ky1/PBL6/tda_seg_unet/preprocess.py",
     "tda_module": "D:/Nam4/Ky1/PBL6/tda_seg_unet/tda.py",
-    "checkpoint_epoch": 12,
+    "checkpoint_epoch": 21,
     "region_weights": [
       0.2,
       0.45,
       0.35
     ],
     "checkpoint_val_metrics": {
-      "wt_global": 0.9253,
-      "tc_global": 0.8885,
-      "et_global": 0.8660,
-      "tc_et_score": 0.8880
+      "wt_global": 0.9248331507486682,
+      "tc_global": 0.8906790720574149,
+      "et_global": 0.8695724898971113,
+      "tc_et_score": 0.8901225840395595
     }
   }
 }

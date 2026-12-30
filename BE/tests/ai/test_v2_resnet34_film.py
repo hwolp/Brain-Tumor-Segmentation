@@ -57,7 +57,7 @@ def _save_v2_dummy_checkpoint(path: Path, *, zero_predict_empty: bool = False) -
         with torch.no_grad():
             model.out.weight.zero_()
             model.out.bias.copy_(torch.tensor([5.0, -5.0, -5.0, -5.0]))
-    torch.save({"epoch": 12, "model": model.state_dict()}, path)
+    torch.save({"epoch": 21, "model": model.state_dict()}, path)
     return path
 
 
@@ -214,7 +214,7 @@ def test_inference_worker_run_claim_passes_t1_and_t2_extra_modality_paths(
                     "attempt_number": 1,
                     "lease_token": "l" * 40,
                     "lease_expires_at": "2026-12-31T00:00:00Z",
-                    "model_version_id": "tda-resnet34-4mri-film:v2-ep12",
+                    "model_version_id": "tda-resnet34-4mri-film:v2-ep21",
                     "manifest": manifest,
                     "files": [
                         {

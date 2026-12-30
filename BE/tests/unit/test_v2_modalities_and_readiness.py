@@ -138,15 +138,15 @@ def test_select_reference_volume_priority_and_schemas() -> None:
     avail = SystemAvailabilityOut(
         accepting_jobs=True,
         worker_online=True,
-        active_model_id="tda-resnet34-4mri-film:v2-ep12",
+        active_model_id="tda-resnet34-4mri-film:v2-ep21",
         updated_at=datetime.now(UTC),
     )
     assert avail.required_modalities == ["flair", "t1ce", "t1", "t2"]
 
     model_out = AdminModelOut(
-        id="tda-resnet34-4mri-film:v2-ep12",
+        id="tda-resnet34-4mri-film:v2-ep21",
         name="ResNet34 FiLM V2",
-        version="v2-ep12",
+        version="v2-ep21",
         checkpoint_sha256="c" * 64,
         expected_shape=[240, 240, 155],
         expected_spacing_mm=[1.0, 1.0, 1.0],
