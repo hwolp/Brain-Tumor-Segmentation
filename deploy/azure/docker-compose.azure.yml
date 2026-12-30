@@ -55,7 +55,7 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?PUBLIC_ORIGIN is required}
       ALLOWED_ORIGINS: '${ALLOWED_ORIGINS:-[]}'
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      MODEL_MANIFEST_PATH: /app/worker/manifest.json
+      MODEL_MANIFEST_PATH: ${MODEL_MANIFEST_PATH:-/app/worker/manifest.json}
       MODEL_CHECKPOINT_PATH: ${MODEL_CHECKPOINT_PATH:-/models/best.pt}
       WORKER_API_BASE_URL: ${WORKER_API_BASE_URL:-http://api:8000}
       WORKER_TOKEN: ${WORKER_TOKEN:?WORKER_TOKEN is required}
