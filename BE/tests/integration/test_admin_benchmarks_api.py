@@ -484,3 +484,44 @@ def test_reap_expired_benchmark_lease_marks_failed(
     assert run_after.error_code == "worker_lease_expired"
     assert worker_after is not None
     assert worker_after.current_job_id is None
+
+
+def test_create_benchmark_rejects_duplicate_mri_content_across_modalities(
+    bench_client: TestClient, bench_db: Session
+) -> None:
+    _seed_user(bench_db, username="admin_dup_chk", role="admin")
+    _seed_worker(bench_db, worker_id="worker-dup-chk")
+    headers = _login_headers(bench_client, "admin_dup_chk")
+
+    flair = np.full(_CASE_SHAPE, 1.0, dtype=np.float32)
+    dup_voxels = np.full(_CASE_SHAPE, 3.5, dtype=np.float32)
+    t2 = np.full(_CASE_SHAPE, 2.5, dtype=np.float32)
+    gt = np.zeros(_CASE_SHAPE, dtype=np.uint8)
+    gt[60:64, 60:64, 70] = 2
+
+    img_dup = nib.Nifti1Image(dup_voxels, np.asarray(_CASE_AFFINE, dtype=np.float64))
+    img_dup.header.set_xyzt_units("mm", "sec")
+    img_dup.set_qform(np.asarray(_CASE_AFFINE, dtype=np.float64), code=1)
+    img_dup.set_sform(np.asarray(_CASE_AFFINE, dtype=np.float64), code=1)
+    raw_bio = io.BytesIO()
+    img_dup.to_file_map(img_dup.make_file_map({"image": raw_bio, "header": raw_bio}))
+
+    resp = bench_client.post(
+        "/api/v1/admin/benchmarks",
+        headers=headers,
+        data={"title": "Dup modality check", "target_worker_id": "worker-dup-chk"},
+        files={
+            "flair": ("case_flair.nii.gz", _make_nifti_gz_bytes(flair), "application/gzip"),
+            "t1ce": ("case_t1ce.nii", raw_bio.getvalue(), "application/octet-stream"),
+            "t1": ("case_t1.nii.gz", _make_nifti_gz_bytes(dup_voxels), "application/gzip"),
+            "t2": ("case_t2.nii.gz", _make_nifti_gz_bytes(t2), "application/gzip"),
+            "gt_mask": ("case_seg.nii.gz", _make_nifti_gz_bytes(gt), "application/gzip"),
+        },
+    )
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["error"]["code"] == "duplicate_volume_content"
+    assert "T1" in body["error"]["message"]
+    assert "T1ce" in body["error"]["message"]
+    assert bench_db.scalars(select(StoredFile)).all() == []
+    assert bench_db.scalars(select(AdminBenchmarkRun)).all() == []

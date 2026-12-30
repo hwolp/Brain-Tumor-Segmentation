@@ -17,6 +17,20 @@ export interface BratsFileMatchResult {
   suggestedTitle: string | null;
 }
 
+export type BenchmarkSlotKind = VolumeModality | 'seg';
+
+export interface FilenameModalityMismatch {
+  slot: BenchmarkSlotKind;
+  detected: BenchmarkSlotKind;
+  fileName: string;
+}
+
+export interface DuplicateFileSelection {
+  slotA: BenchmarkSlotKind;
+  slotB: BenchmarkSlotKind;
+  fileName: string;
+}
+
 function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
@@ -294,4 +308,95 @@ export function matchBratsFiles(
     unmatchedFiles,
     suggestedTitle: deriveSuggestedTitle(recognizedNames),
   };
+}
+
+const ORDERED_BENCHMARK_SLOTS: readonly BenchmarkSlotKind[] = [
+  'flair',
+  't1ce',
+  't1',
+  't2',
+  'seg',
+];
+
+export function formatModalityLabel(kind: BenchmarkSlotKind): string {
+  switch (kind) {
+    case 'flair':
+      return 'FLAIR';
+    case 't1ce':
+      return 'T1ce';
+    case 't1':
+      return 'T1';
+    case 't2':
+      return 'T2';
+    case 'seg':
+      return 'nhãn chuẩn (_seg)';
+  }
+}
+
+export function detectFilenameModalityMismatch(
+  filename: string,
+  target: BenchmarkSlotKind,
+): FilenameModalityMismatch | null {
+  const detected = detectBratsModalityFromFilename(filename);
+  if (detected === null || detected === target) {
+    return null;
+  }
+  return {
+    slot: target,
+    detected,
+    fileName: filename,
+  };
+}
+
+function isSameSelectedFile(a: File, b: File): boolean {
+  if (a === b) return true;
+  return a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+}
+
+export function findDuplicateSelectedFiles(
+  entries: Partial<Record<BenchmarkSlotKind, File | null>>,
+): DuplicateFileSelection[] {
+  const duplicates: DuplicateFileSelection[] = [];
+  for (let i = 0; i < ORDERED_BENCHMARK_SLOTS.length; i += 1) {
+    const slotA = ORDERED_BENCHMARK_SLOTS[i]!;
+    const fileA = entries[slotA];
+    if (!fileA) continue;
+    for (let j = i + 1; j < ORDERED_BENCHMARK_SLOTS.length; j += 1) {
+      const slotB = ORDERED_BENCHMARK_SLOTS[j]!;
+      const fileB = entries[slotB];
+      if (!fileB) continue;
+      if (isSameSelectedFile(fileA, fileB)) {
+        duplicates.push({
+          slotA,
+          slotB,
+          fileName: fileA.name,
+        });
+      }
+    }
+  }
+  return duplicates;
+}
+
+export function planBenchmarkSlotReassignment(
+  current: Record<BenchmarkSlotKind, File | null>,
+): Record<BenchmarkSlotKind, File | null> | null {
+  const next: Record<BenchmarkSlotKind, File | null> = {
+    flair: null,
+    t1ce: null,
+    t1: null,
+    t2: null,
+    seg: null,
+  };
+
+  for (const slot of ORDERED_BENCHMARK_SLOTS) {
+    const file = current[slot];
+    if (!file) continue;
+    const target = detectBratsModalityFromFilename(file.name) ?? slot;
+    if (next[target] !== null) {
+      return null;
+    }
+    next[target] = file;
+  }
+
+  return next;
 }

@@ -91,6 +91,8 @@ const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
     'Cấu hình đã được cập nhật ở một phiên khác. Hãy tải lại trước khi lưu.',
   modality_exists:
     'Xung MRI này đã tồn tại trong ca chụp. Hãy xóa xung cũ trước khi tải lên lại.',
+  duplicate_volume_content:
+    'Nội dung ảnh MRI trùng hệt với một xung khác đã tải lên. Vui lòng kiểm tra để tránh tải nhầm cùng một tệp cho hai xung.',
   inputs_locked:
     'Không thể thay đổi hoặc xóa xung MRI vì ca chụp đã có tác vụ AI hoặc phiên bản mask.',
   invalid_file_extension:
@@ -238,6 +240,7 @@ const PREFER_SERVER_MESSAGE_CODES = new Set([
   'geometry_mismatch',
   'unsupported_geometry',
   'storage_quota_exceeded',
+  'duplicate_volume_content',
 ]);
 
 function hasVietnameseDiacritics(msg: string): boolean {

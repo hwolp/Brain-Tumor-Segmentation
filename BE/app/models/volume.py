@@ -42,6 +42,13 @@ class Volume(Base):
             unique=True,
             postgresql_where=text("deleted_at IS NULL"),
         ),
+        Index(
+            "ux_volumes_case_content_sha256_active",
+            "case_id",
+            "content_sha256",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL AND content_sha256 IS NOT NULL"),
+        ),
         Index("ix_volumes_file_id", "file_id"),
     )
 
@@ -77,6 +84,7 @@ class Volume(Base):
     datatype: Mapped[str] = mapped_column(String(64), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    content_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     validation_status: Mapped[str] = mapped_column(String(16), nullable=False)
     validation_errors: Mapped[list[str]] = mapped_column(
         JSON().with_variant(JSONB(astext_type=Text()), "postgresql"),

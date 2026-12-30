@@ -9,7 +9,11 @@ import {
 } from '@/shared/api/networkConfig';
 import {
   detectBratsModalityFromFilename,
+  detectFilenameModalityMismatch,
+  findDuplicateSelectedFiles,
+  formatModalityLabel,
   matchBratsFiles,
+  planBenchmarkSlotReassignment,
   prepareNiftiForUpload,
 } from '@/shared/api/niftiUploadPrep';
 import { uploadMultipartWithProgress } from '@/shared/api/uploadTransport';
@@ -53,6 +57,110 @@ describe('BraTS2020 filename detection and batch matching', () => {
     const benchMatch = matchBratsFiles(files, { includeSeg: true });
     expect(benchMatch.segFile?.name).toBe('BraTS20_Training_007_seg.nii');
     expect(benchMatch.ignoredSegFiles).toHaveLength(0);
+  });
+
+  it('detects filename modality mismatches, duplicate selections, and computes safe slot reassignments', () => {
+    expect(formatModalityLabel('flair')).toBe('FLAIR');
+    expect(formatModalityLabel('t1ce')).toBe('T1ce');
+    expect(formatModalityLabel('t1')).toBe('T1');
+    expect(formatModalityLabel('t2')).toBe('T2');
+    expect(formatModalityLabel('seg')).toBe('nhãn chuẩn (_seg)');
+
+    expect(detectFilenameModalityMismatch('BraTS20_001_t1ce.nii', 't1')).toEqual({
+      slot: 't1',
+      detected: 't1ce',
+      fileName: 'BraTS20_001_t1ce.nii',
+    });
+    expect(detectFilenameModalityMismatch('BraTS20_001_t1.nii.gz', 't1ce')).toEqual({
+      slot: 't1ce',
+      detected: 't1',
+      fileName: 'BraTS20_001_t1.nii.gz',
+    });
+    expect(detectFilenameModalityMismatch('BraTS20_001_flair.nii', 'seg')).toEqual({
+      slot: 'seg',
+      detected: 'flair',
+      fileName: 'BraTS20_001_flair.nii',
+    });
+    expect(detectFilenameModalityMismatch('BraTS20_001_t1.nii', 't1')).toBeNull();
+    expect(detectFilenameModalityMismatch('scan_01.nii.gz', 't1')).toBeNull();
+
+    const shared = new File(['same'], 'case_flair.nii.gz', { lastModified: 1234 });
+    const sameMetaCopy = new File(['copy'], 'case_flair.nii.gz', { lastModified: 1234 });
+    const other = new File(['diff'], 'case_t2.nii.gz', { lastModified: 5678 });
+
+    expect(
+      findDuplicateSelectedFiles({
+        flair: shared,
+        t1ce: shared,
+        t1: sameMetaCopy,
+        t2: other,
+        seg: null,
+      }),
+    ).toEqual([
+      { slotA: 'flair', slotB: 't1ce', fileName: 'case_flair.nii.gz' },
+      { slotA: 'flair', slotB: 't1', fileName: 'case_flair.nii.gz' },
+      { slotA: 't1ce', slotB: 't1', fileName: 'case_flair.nii.gz' },
+    ]);
+    expect(
+      findDuplicateSelectedFiles({
+        flair: shared,
+        t1ce: other,
+        t1: null,
+        t2: null,
+        seg: null,
+      }),
+    ).toEqual([]);
+
+    const flairF = new File(['f'], 'p_flair.nii.gz');
+    const t1ceF = new File(['c'], 'p_t1ce.nii.gz');
+    const t1F = new File(['1'], 'p_t1.nii.gz');
+    const t2F = new File(['2'], 'p_t2.nii.gz');
+    const segF = new File(['s'], 'p_seg.nii.gz');
+
+    // Clean 2-way swap (T1 <-> T1ce)
+    expect(
+      planBenchmarkSlotReassignment({
+        flair: flairF,
+        t1ce: t1F,
+        t1: t1ceF,
+        t2: t2F,
+        seg: segF,
+      }),
+    ).toEqual({
+      flair: flairF,
+      t1ce: t1ceF,
+      t1: t1F,
+      t2: t2F,
+      seg: segF,
+    });
+
+    // Move misplaced file into empty slot
+    expect(
+      planBenchmarkSlotReassignment({
+        flair: flairF,
+        t1ce: null,
+        t1: t1ceF,
+        t2: null,
+        seg: null,
+      }),
+    ).toEqual({
+      flair: flairF,
+      t1ce: t1ceF,
+      t1: null,
+      t2: null,
+      seg: null,
+    });
+
+    // Collision (two files both claiming T1ce) returns null
+    expect(
+      planBenchmarkSlotReassignment({
+        flair: flairF,
+        t1ce: t1ceF,
+        t1: new File(['c2'], 'p2_t1ce.nii.gz'),
+        t2: t2F,
+        seg: segF,
+      }),
+    ).toBeNull();
   });
 });
 

@@ -115,7 +115,12 @@ interface MockXhrInstance {
   emitProgress: (loaded: number, total: number) => void;
   emitUploadComplete: () => void;
   emitSuccess: (data: unknown, status?: number) => void;
-  emitError: (code: string, requestId: string, status: number) => void;
+  emitError: (
+    code: string,
+    requestId: string,
+    status: number,
+    message?: string,
+  ) => void;
 }
 
 function installMockXhr() {
@@ -187,13 +192,18 @@ function installMockXhr() {
       this.onload?.();
     }
 
-    emitError(code: string, requestId: string, status: number) {
+    emitError(
+      code: string,
+      requestId: string,
+      status: number,
+      message = 'Error',
+    ) {
       this.status = status;
       this.responseHeaders['X-Request-ID'] = requestId;
       this.responseText = JSON.stringify({
         error: {
           code,
-          message: 'Error',
+          message,
           details: null,
           request_id: requestId,
         },
@@ -1772,6 +1782,147 @@ describe('P3-FE Patient, Case & MRI Upload Flows', () => {
     expect(
       within(t2Slot).getByText('BraTS20_Training_001_t2.nii.gz'),
     ).toBeInTheDocument();
+
+    xhrMock.restore();
+  });
+
+  it('warns on filename modality mismatch, moves or overrides on confirm, hides move when target occupied, and displays 422 duplicate_volume_content', async () => {
+    const user = userEvent.setup();
+    const xhrMock = installMockXhr();
+
+    let volumes: VolumeDto[] = [];
+    const caseState: CaseDto = {
+      id: 'case-guard-1',
+      patient_id: 'pat-1',
+      study_date: '2026-05-12',
+      notes: 'Guard test',
+      reference_volume_id: null,
+      readiness: 'missing_inputs',
+      is_inputs_locked: false,
+      can_run_inference: false,
+      blocking_reasons: ['Thiếu xung FLAIR', 'Thiếu xung T1ce'],
+      latest_mask_version_id: null,
+      created_at: '2026-05-12T00:00:00Z',
+      updated_at: '2026-05-12T00:00:00Z',
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const health = createHealthResponse(url);
+      if (health) return health;
+      if (url.endsWith('/api/v1/cases/case-guard-1')) {
+        return jsonResponse(caseState);
+      }
+      if (url.endsWith('/api/v1/cases/case-guard-1/volumes')) {
+        return jsonResponse(volumes);
+      }
+      if (url.endsWith('/api/v1/cases/case-guard-1/jobs')) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      if (url.endsWith('/api/v1/cases/case-guard-1/mask-versions')) {
+        return jsonResponse({ items: [], total: 0, page: 1, page_size: 20 });
+      }
+      return jsonResponse({});
+    });
+
+    renderAppAt(['/doctor/cases/case-guard-1']);
+    const t1ceSlot = await screen.findByTestId('volume-slot-t1ce');
+    const t1Slot = screen.getByTestId('volume-slot-t1');
+    const t2Slot = screen.getByTestId('volume-slot-t2');
+
+    // 1. Selecting BraTS20_001_t1ce.nii.gz into T1 slot triggers warning with zero XHR sent
+    fireEvent.change(within(t1Slot).getByLabelText(/Chọn tệp Xung T1/i), {
+      target: {
+        files: [new File(['t1ce-bytes'], 'BraTS20_001_t1ce.nii.gz')],
+      },
+    });
+    expect(
+      await within(t1Slot).findByText(/Cảnh báo có thể chọn nhầm xung \(T1ce\)/i),
+    ).toBeInTheDocument();
+    expect(xhrMock.instances).toHaveLength(0);
+
+    // Click "Chuyển sang ô T1ce" -> clears T1 warning and uploads to T1ce slot
+    await user.click(
+      within(t1Slot).getByRole('button', { name: 'Chuyển sang ô T1ce' }),
+    );
+    await waitFor(() => {
+      expect(xhrMock.instances).toHaveLength(1);
+    });
+    expect(xhrMock.instances[0]!.body?.get('modality')).toBe('t1ce');
+    expect(
+      within(t1Slot).queryByText(/Cảnh báo có thể chọn nhầm xung/i),
+    ).not.toBeInTheDocument();
+
+    const committedT1ce: VolumeDto = {
+      id: 'vol-t1ce-guard',
+      case_id: 'case-guard-1',
+      modality: 't1ce',
+      file_id: 'f-t1ce-guard',
+      filename: 'BraTS20_001_t1ce.nii.gz',
+      validation_status: 'valid',
+      shape: [240, 240, 155],
+      spacing_mm: [1, 1, 1],
+      affine: null,
+      orientation: 'RAS',
+      size_bytes: 1024,
+      sha256: 'sha-t1ce-guard',
+    };
+    volumes = [committedT1ce];
+    await act(async () => {
+      xhrMock.instances[0]!.emitSuccess(committedT1ce, 201);
+    });
+    await within(t1ceSlot).findByText('BraTS20_001_t1ce.nii.gz');
+
+    // 2. When T1ce is already occupied, selecting a T1ce filename in T1 hides move button
+    fireEvent.change(within(t1Slot).getByLabelText(/Chọn tệp Xung T1/i), {
+      target: {
+        files: [new File(['t1ce-other'], 'BraTS20_001_t1ce.nii.gz')],
+      },
+    });
+    expect(
+      await within(t1Slot).findByText(/Ô T1ce hiện đã có tệp hoặc đang tải lên/i),
+    ).toBeInTheDocument();
+    expect(
+      within(t1Slot).queryByRole('button', { name: 'Chuyển sang ô T1ce' }),
+    ).not.toBeInTheDocument();
+    await user.click(within(t1Slot).getByRole('button', { name: 'Chọn tệp khác' }));
+
+    // 3. Selecting BraTS20_001_t2.nii.gz into T1 and clicking "Vẫn tải lên ô T1" uploads as modality=t1
+    fireEvent.change(within(t1Slot).getByLabelText(/Chọn tệp Xung T1/i), {
+      target: {
+        files: [new File(['t2-misplaced'], 'BraTS20_001_t2.nii.gz')],
+      },
+    });
+    await within(t1Slot).findByText(/Cảnh báo có thể chọn nhầm xung \(T2\)/i);
+    await user.click(
+      within(t1Slot).getByRole('button', { name: 'Vẫn tải lên ô T1' }),
+    );
+    await waitFor(() => {
+      expect(xhrMock.instances).toHaveLength(2);
+    });
+    expect(xhrMock.instances[1]!.body?.get('modality')).toBe('t1');
+
+    // 4. Server 422 duplicate_volume_content displays server Vietnamese message inside slot alert
+    fireEvent.change(within(t2Slot).getByLabelText(/Chọn tệp Xung T2/i), {
+      target: {
+        files: [new File(['dup-bytes'], 'patient_t2.nii.gz')],
+      },
+    });
+    await waitFor(() => {
+      expect(xhrMock.instances).toHaveLength(3);
+    });
+    const serverDupMsg =
+      'Nội dung ảnh MRI trùng hệt với xung FLAIR đã tải lên của ca chụp.';
+    act(() => {
+      xhrMock.instances[2]!.emitError(
+        'duplicate_volume_content',
+        'req-dup-422',
+        422,
+        serverDupMsg,
+      );
+    });
+    expect(await within(t2Slot).findByText(serverDupMsg)).toBeInTheDocument();
+    expect(within(t2Slot).getByText(/req-dup-422/i)).toBeInTheDocument();
 
     xhrMock.restore();
   });

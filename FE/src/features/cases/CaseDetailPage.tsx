@@ -35,7 +35,11 @@ import {
   formatTransferSpeed,
   type UploadTransferStats,
 } from '@/shared/api/networkConfig';
-import { matchBratsFiles } from '@/shared/api/niftiUploadPrep';
+import {
+  detectFilenameModalityMismatch,
+  formatModalityLabel,
+  matchBratsFiles,
+} from '@/shared/api/niftiUploadPrep';
 import {
   MAX_UPLOAD_BYTES,
   deleteCase,
@@ -522,6 +526,8 @@ export function CaseDetailPage() {
     }
     return map;
   }, [data?.volumes]);
+  const volumesByModalityRef = React.useRef(volumesByModality);
+  volumesByModalityRef.current = volumesByModality;
   const requiredModalities: readonly VolumeModality[] =
     availabilityQuery.data?.required_modalities ?? ALL_MODALITIES;
   const requiredLabel = requiredModalities
@@ -916,6 +922,27 @@ export function CaseDetailPage() {
         return;
       }
 
+      const mismatch = detectFilenameModalityMismatch(file.name, modality);
+      if (mismatch && mismatch.detected !== 'seg') {
+        const detectedModality = mismatch.detected;
+        setSlotStates((prev) => {
+          const targetBusy =
+            prev[detectedModality].status === 'uploading' ||
+            prev[detectedModality].status === 'queued';
+          const targetExists = Boolean(volumesByModalityRef.current[detectedModality]);
+          return {
+            ...prev,
+            [modality]: {
+              status: 'modality_mismatch_warning',
+              file,
+              detectedModality,
+              canMoveToDetectedSlot: !targetExists && !targetBusy,
+            },
+          };
+        });
+        return;
+      }
+
       setSlotStates((prev) => ({
         ...prev,
         [modality]: {
@@ -1006,6 +1033,67 @@ export function CaseDetailPage() {
           file: current.file,
         },
       };
+    });
+  };
+
+  const handleConfirmMismatchUpload = (modality: VolumeModality) => {
+    setSlotStates((prev) => {
+      const current = prev[modality];
+      if (current.status !== 'modality_mismatch_warning') return prev;
+      return {
+        ...prev,
+        [modality]: {
+          status: 'queued',
+          file: current.file,
+        },
+      };
+    });
+  };
+
+  const handleMoveMismatchToDetectedSlot = (
+    fromModality: VolumeModality,
+    toModality: VolumeModality,
+  ) => {
+    const current = slotStates[fromModality];
+    if (current.status !== 'modality_mismatch_warning') return;
+
+    const targetOccupied =
+      Boolean(volumesByModalityRef.current[toModality]) ||
+      slotStates[toModality].status === 'uploading' ||
+      slotStates[toModality].status === 'queued';
+
+    if (targetOccupied) {
+      pushToast({
+        variant: 'warning',
+        title: `Ô ${formatModalityLabel(toModality)} hiện không trống`,
+        description: `Ô ${formatModalityLabel(toModality)} đã có tệp hoặc đang tải lên. Vui lòng chọn tệp khác hoặc vẫn tải vào ô hiện tại.`,
+      });
+      setSlotStates((prev) => {
+        const entry = prev[fromModality];
+        if (entry.status !== 'modality_mismatch_warning') return prev;
+        return {
+          ...prev,
+          [fromModality]: {
+            ...entry,
+            canMoveToDetectedSlot: false,
+          },
+        };
+      });
+      return;
+    }
+
+    setSlotStates((prev) => ({
+      ...prev,
+      [fromModality]: { status: 'idle' },
+      [toModality]: {
+        status: 'queued',
+        file: current.file,
+      },
+    }));
+    pushToast({
+      variant: 'info',
+      title: `Đã chuyển tệp sang ô ${formatModalityLabel(toModality)}`,
+      description: current.file.name,
     });
   };
 
@@ -1516,6 +1604,8 @@ export function CaseDetailPage() {
                 lockReason={lockReason}
                 onSelectFile={handleSelectFile}
                 onConfirmSegUpload={handleConfirmSegUpload}
+                onConfirmMismatchUpload={handleConfirmMismatchUpload}
+                onMoveMismatchToDetectedSlot={handleMoveMismatchToDetectedSlot}
                 onDismissSlotState={handleDismissSlotState}
                 onCancelUpload={handleCancelUpload}
                 onRequestDeleteVolume={(vol) => {

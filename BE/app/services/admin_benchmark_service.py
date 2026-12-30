@@ -44,9 +44,11 @@ from app.services.volume_service import resolve_effective_quotas
 from app.validators.nifti_validator import (
     DEFAULT_MAX_DECOMPRESSED_BYTES,
     DEFAULT_MAX_UPLOAD_BYTES,
+    ValidatedNiftiUpload,
     VolumeGeometry,
     _detect_nifti_extension,
     _stream_upload_to_staging,
+    check_duplicate_benchmark_volumes,
     check_geometry_compatibility,
     check_model_profile,
     extract_required_modalities,
@@ -422,6 +424,16 @@ class AdminBenchmarkService:
                         affine=t2_val.affine,
                     ),
                 )
+
+            mri_uploads: list[tuple[str, ValidatedNiftiUpload]] = [
+                ("flair", flair_val),
+                ("t1ce", t1ce_val),
+            ]
+            if t1_val is not None:
+                mri_uploads.append(("t1", t1_val))
+            if t2_val is not None:
+                mri_uploads.append(("t2", t2_val))
+            check_duplicate_benchmark_volumes(mri_uploads)
 
             compatible, warnings = check_model_profile(
                 shape=flair_val.shape,

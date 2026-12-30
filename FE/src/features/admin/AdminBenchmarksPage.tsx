@@ -17,7 +17,15 @@ import {
   type UploadProgressInfo,
   type UploadTransferStats,
 } from '@/shared/api/networkConfig';
-import { matchBratsFiles } from '@/shared/api/niftiUploadPrep';
+import {
+  detectFilenameModalityMismatch,
+  findDuplicateSelectedFiles,
+  formatModalityLabel,
+  matchBratsFiles,
+  planBenchmarkSlotReassignment,
+  type BenchmarkSlotKind,
+  type FilenameModalityMismatch,
+} from '@/shared/api/niftiUploadPrep';
 import { useQueryErrorToast } from '@/shared/api/useQueryErrorToast';
 import type { AdminBenchmarkSummaryDto, VolumeModality } from '@/shared/api/types';
 import { formatDateTimeVN } from '@/shared/lib/datetime';
@@ -63,6 +71,7 @@ export function AdminBenchmarksPage() {
   const [t1File, setT1File] = React.useState<File | null>(null);
   const [t2File, setT2File] = React.useState<File | null>(null);
   const [gtMaskFile, setGtMaskFile] = React.useState<File | null>(null);
+  const [mismatchConfirmed, setMismatchConfirmed] = React.useState(false);
   const [uploadProgress, setUploadProgress] = React.useState<UploadProgressInfo | null>(null);
   const [isQuickDragOver, setIsQuickDragOver] = React.useState(false);
 
@@ -82,9 +91,19 @@ export function AdminBenchmarksPage() {
     };
   }, []);
 
+  const updateSlotFile = (slot: BenchmarkSlotKind, file: File | null) => {
+    setMismatchConfirmed(false);
+    if (slot === 'flair') setFlairFile(file);
+    else if (slot === 't1ce') setT1ceFile(file);
+    else if (slot === 't1') setT1File(file);
+    else if (slot === 't2') setT2File(file);
+    else setGtMaskFile(file);
+  };
+
   const handleQuickSelectFiles = (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
+    setMismatchConfirmed(false);
     const { matched, segFile, unmatchedFiles, suggestedTitle } = matchBratsFiles(files, {
       includeSeg: true,
     });
@@ -258,6 +277,7 @@ export function AdminBenchmarksPage() {
       setT1File(null);
       setT2File(null);
       setGtMaskFile(null);
+      setMismatchConfirmed(false);
       if (quickSelectInputRef.current) quickSelectInputRef.current.value = '';
       if (flairInputRef.current) flairInputRef.current.value = '';
       if (t1ceInputRef.current) t1ceInputRef.current.value = '';
@@ -332,6 +352,60 @@ export function AdminBenchmarksPage() {
     },
   });
 
+  const selectedSlots = React.useMemo<Record<BenchmarkSlotKind, File | null>>(
+    () => ({
+      flair: flairFile,
+      t1ce: t1ceFile,
+      t1: t1File,
+      t2: t2File,
+      seg: gtMaskFile,
+    }),
+    [flairFile, t1ceFile, t1File, t2File, gtMaskFile],
+  );
+
+  const duplicateSelections = React.useMemo(
+    () => findDuplicateSelectedFiles(selectedSlots),
+    [selectedSlots],
+  );
+
+  const filenameMismatches = React.useMemo<FilenameModalityMismatch[]>(() => {
+    const list: FilenameModalityMismatch[] = [];
+    for (const slot of ['flair', 't1ce', 't1', 't2', 'seg'] as const) {
+      const file = selectedSlots[slot];
+      if (!file) continue;
+      const m = detectFilenameModalityMismatch(file.name, slot);
+      if (m) list.push(m);
+    }
+    return list;
+  }, [selectedSlots]);
+
+  const reassignmentPlan = React.useMemo(
+    () =>
+      filenameMismatches.length > 0 && duplicateSelections.length === 0
+        ? planBenchmarkSlotReassignment(selectedSlots)
+        : null,
+    [duplicateSelections.length, filenameMismatches.length, selectedSlots],
+  );
+
+  const handleAutoReassignSlots = () => {
+    if (!reassignmentPlan) return;
+    setFlairFile(reassignmentPlan.flair);
+    setT1ceFile(reassignmentPlan.t1ce);
+    setT1File(reassignmentPlan.t1);
+    setT2File(reassignmentPlan.t2);
+    setGtMaskFile(reassignmentPlan.seg);
+    if (flairInputRef.current) flairInputRef.current.value = '';
+    if (t1ceInputRef.current) t1ceInputRef.current.value = '';
+    if (t1InputRef.current) t1InputRef.current.value = '';
+    if (t2InputRef.current) t2InputRef.current.value = '';
+    if (gtMaskInputRef.current) gtMaskInputRef.current.value = '';
+    setMismatchConfirmed(false);
+    pushToast({
+      variant: 'info',
+      title: 'Đã tự động sắp xếp lại các tệp vào đúng ô xung',
+    });
+  };
+
   const selectedWorker = (workersQuery.data ?? []).find(
     (w) => w.worker_id === targetWorkerId,
   );
@@ -345,6 +419,8 @@ export function AdminBenchmarksPage() {
         (!requiresT1 || t1File) &&
         (!requiresT2 || t2File),
     ) &&
+    duplicateSelections.length === 0 &&
+    (filenameMismatches.length === 0 || mismatchConfirmed) &&
     !createMutation.isPending;
 
   const columns: DataTableColumn<AdminBenchmarkSummaryDto>[] = [
@@ -623,7 +699,7 @@ export function AdminBenchmarksPage() {
                 ref={flairInputRef}
                 type="file"
                 accept=".nii,.nii.gz,.gz"
-                onChange={(e) => setFlairFile(e.target.files?.[0] ?? null)}
+                onChange={(e) => updateSlotFile('flair', e.target.files?.[0] ?? null)}
                 className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
               />
             )}
@@ -641,7 +717,7 @@ export function AdminBenchmarksPage() {
                 ref={t1ceInputRef}
                 type="file"
                 accept=".nii,.nii.gz,.gz"
-                onChange={(e) => setT1ceFile(e.target.files?.[0] ?? null)}
+                onChange={(e) => updateSlotFile('t1ce', e.target.files?.[0] ?? null)}
                 className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
               />
             )}
@@ -659,7 +735,7 @@ export function AdminBenchmarksPage() {
                 ref={t1InputRef}
                 type="file"
                 accept=".nii,.nii.gz,.gz"
-                onChange={(e) => setT1File(e.target.files?.[0] ?? null)}
+                onChange={(e) => updateSlotFile('t1', e.target.files?.[0] ?? null)}
                 className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
               />
             )}
@@ -677,7 +753,7 @@ export function AdminBenchmarksPage() {
                 ref={t2InputRef}
                 type="file"
                 accept=".nii,.nii.gz,.gz"
-                onChange={(e) => setT2File(e.target.files?.[0] ?? null)}
+                onChange={(e) => updateSlotFile('t2', e.target.files?.[0] ?? null)}
                 className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
               />
             )}
@@ -695,7 +771,7 @@ export function AdminBenchmarksPage() {
                 ref={gtMaskInputRef}
                 type="file"
                 accept=".nii,.nii.gz,.gz"
-                onChange={(e) => setGtMaskFile(e.target.files?.[0] ?? null)}
+                onChange={(e) => updateSlotFile('seg', e.target.files?.[0] ?? null)}
                 className="block w-full text-sm file:mr-3 file:rounded-[var(--radius-inner)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:px-3 file:py-1.5 file:text-xs file:font-medium"
               />
             )}
@@ -782,6 +858,58 @@ export function AdminBenchmarksPage() {
                       }`}
                 </span>
               </div>
+            </div>
+          )}
+
+          {duplicateSelections.length > 0 && (
+            <div className="md:col-span-2">
+              <Alert
+                variant="error"
+                title="Phát hiện chọn trùng tệp giữa các ô"
+                description={duplicateSelections
+                  .map(
+                    (d) =>
+                      `${formatModalityLabel(d.slotA)} và ${formatModalityLabel(d.slotB)} đang dùng cùng tệp "${d.fileName}"`,
+                  )
+                  .join(' · ')}
+              />
+            </div>
+          )}
+
+          {duplicateSelections.length === 0 && filenameMismatches.length > 0 && (
+            <div className="md:col-span-2">
+              <Alert
+                variant="warning"
+                title="Cảnh báo có thể chọn nhầm xung MRI"
+                description={filenameMismatches
+                  .map(
+                    (m) =>
+                      `Ô ${formatModalityLabel(m.slot)} đang chọn tệp có tên khớp xung ${formatModalityLabel(m.detected)} (${m.fileName})`,
+                  )
+                  .join(' · ')}
+                action={
+                  reassignmentPlan !== null ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      onClick={handleAutoReassignSlots}
+                    >
+                      Tự sắp xếp lại đúng ô
+                    </Button>
+                  ) : undefined
+                }
+              >
+                <label className="mt-1 inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={mismatchConfirmed}
+                    onChange={(e) => setMismatchConfirmed(e.target.checked)}
+                    className="size-4 rounded border-[var(--border-default)]"
+                  />
+                  <span>Tôi đã kiểm tra và xác nhận các tệp đã chọn đúng xung</span>
+                </label>
+              </Alert>
             </div>
           )}
 

@@ -207,6 +207,7 @@ def test_volume_ambiguous_commit_preserves_file_and_hard_quota_cap_enforced(
     fix_db.commit()
 
     tiny_cap_settings = fix_settings.model_copy(update={"DOCTOR_QUOTA_BYTES": 100})
+    t1ce_payload = _nifti_gz_bytes(np.ones((8, 8, 8), dtype=np.float32), np.eye(4))
     with TestClient(
         create_app(settings=tiny_cap_settings), raise_server_exceptions=False
     ) as capped_client:
@@ -215,7 +216,7 @@ def test_volume_ambiguous_commit_preserves_file_and_hard_quota_cap_enforced(
             f"/api/v1/cases/{case_id}/volumes",
             headers=capped_hdrs,
             data={"modality": "t1ce"},
-            files={"file": ("t1ce.nii.gz", payload, "application/gzip")},
+            files={"file": ("t1ce.nii.gz", t1ce_payload, "application/gzip")},
         )
         assert r_quota.status_code == 413
         assert r_quota.json()["error"]["code"] == "storage_quota_exceeded"
@@ -326,8 +327,8 @@ def test_oblique_volume_blocks_inference_and_job_lifecycle_fixes(
         ],
         dtype=np.float64,
     )
-    obl_bytes = _nifti_gz_bytes(np.zeros(_BRATS_SHAPE, dtype=np.float32), obl_aff)
-    for mod in ("flair", "t1ce", "t1", "t2"):
+    for idx, mod in enumerate(("flair", "t1ce", "t1", "t2"), start=1):
+        obl_bytes = _nifti_gz_bytes(np.full(_BRATS_SHAPE, float(idx), dtype=np.float32), obl_aff)
         rv = fix_client.post(
             f"/api/v1/cases/{obl_case_id}/volumes",
             headers=hdrs,
@@ -357,7 +358,6 @@ def test_oblique_volume_blocks_inference_and_job_lifecycle_fixes(
 
     storage = LocalStorageAdapter(fix_settings.effective_storage_root)
     axis_aff = np.eye(4, dtype=np.float64)
-    valid_bytes = _nifti_gz_bytes(np.zeros(_BRATS_SHAPE, dtype=np.float32), axis_aff)
 
     _, broken_case_id = _create_case(fix_client, hdrs, "PAT-BROKEN-Q")
     broken_job = InferenceJob(
@@ -372,7 +372,8 @@ def test_oblique_volume_blocks_inference_and_job_lifecycle_fixes(
     broken_job_id = str(broken_job.id)
 
     _, ready_case_id = _create_case(fix_client, hdrs, "PAT-READY-Q")
-    for mod in ("flair", "t1ce", "t1", "t2"):
+    for idx, mod in enumerate(("flair", "t1ce", "t1", "t2"), start=1):
+        valid_bytes = _nifti_gz_bytes(np.full(_BRATS_SHAPE, float(idx), dtype=np.float32), axis_aff)
         assert (
             fix_client.post(
                 f"/api/v1/cases/{ready_case_id}/volumes",

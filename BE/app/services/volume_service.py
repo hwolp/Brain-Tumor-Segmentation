@@ -31,6 +31,7 @@ from app.services.case_service import compute_case_inference_status
 from app.services.stored_file_service import StoredFileService
 from app.validators.nifti_validator import (
     VolumeGeometry,
+    check_duplicate_volume_content,
     check_geometry_compatibility,
     check_model_profile,
     validate_and_stage_nifti_upload,
@@ -308,6 +309,11 @@ class VolumeService:
                         affine=validated.affine,
                     ),
                 )
+                check_duplicate_volume_content(
+                    existing_volumes=existing_volumes,
+                    incoming_sha256=validated.sha256,
+                    incoming_content_sha256=validated.content_sha256,
+                )
 
             # Atomic quota check under DB transaction locks
             self.files.acquire_quota_locks(doctor_id)
@@ -358,6 +364,7 @@ class VolumeService:
                 datatype=validated.datatype,
                 size_bytes=validated.size_bytes,
                 sha256=validated.sha256,
+                content_sha256=validated.content_sha256,
                 validation_status="valid",
                 validation_errors=[],
             )
@@ -365,6 +372,16 @@ class VolumeService:
             try:
                 self.db.flush()
             except IntegrityError as exc:
+                if "ux_volumes_case_content_sha256_active" in str(exc):
+                    raise AppError(
+                        status_code=422,
+                        code="duplicate_volume_content",
+                        message=(
+                            "Nội dung ảnh MRI trùng hệt với một xung khác đã tải lên của ca chụp. "
+                            "Vui lòng kiểm tra để tránh tải nhầm cùng một tệp cho hai xung "
+                            "khác nhau."
+                        ),
+                    ) from exc
                 raise AppError(
                     status_code=409,
                     code="modality_exists",

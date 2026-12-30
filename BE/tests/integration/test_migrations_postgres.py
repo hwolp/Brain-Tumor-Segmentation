@@ -146,6 +146,12 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(ensure_postgres_ready: str) -> 
         assert "ux_volumes_case_modality_active" in {
             i["name"] for i in inspector.get_indexes("volumes")
         }
+        assert "ux_volumes_case_content_sha256_active" in {
+            i["name"] for i in inspector.get_indexes("volumes")
+        }
+        assert "content_sha256" in {
+            col["name"] for col in inspector.get_columns("volumes")
+        }
         vol_checks = {c["name"]: c for c in inspector.get_check_constraints("volumes")}
         assert "ck_volumes_modality" in vol_checks
         assert "'t1'" in vol_checks["ck_volumes_modality"]["sqltext"]
@@ -199,6 +205,12 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(ensure_postgres_ready: str) -> 
         }
         assert "ck_volumes_modality" in {
             c["name"] for c in inspector.get_check_constraints("volumes")
+        }
+        assert "ux_volumes_case_content_sha256_active" in {
+            i["name"] for i in inspector.get_indexes("volumes")
+        }
+        assert "content_sha256" in {
+            col["name"] for col in inspector.get_columns("volumes")
         }
         assert {"t1_file_id", "t2_file_id"} <= {
             col["name"] for col in inspector.get_columns("admin_benchmark_runs")

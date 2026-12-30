@@ -38,8 +38,10 @@ def _make_nifti_gz_bytes(
     spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
     origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
     dtype: Any = np.float32,
+    fill_value: float = 0.0,
+    compressed: bool = True,
 ) -> bytes:
-    data = np.zeros(shape, dtype=dtype)
+    data = np.full(shape, fill_value, dtype=dtype)
     affine = np.diag([spacing[0], spacing[1], spacing[2], 1.0])
     affine[:3, 3] = list(origin)
     img = nib.Nifti1Image(data, affine)
@@ -49,7 +51,8 @@ def _make_nifti_gz_bytes(
     bio = io.BytesIO()
     fmap = img.make_file_map({"image": bio, "header": bio})
     img.to_file_map(fmap)
-    return gzip.compress(bio.getvalue())
+    raw = bio.getvalue()
+    return gzip.compress(raw) if compressed else raw
 
 
 @pytest.fixture()
@@ -545,7 +548,7 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
     case_id = r_case.json()["id"]
 
     # 1. Upload T1ce first (non-BraTS shape 32x32x16 -> valid for viewer, blocks AI)
-    t1ce_small = _make_nifti_gz_bytes((32, 32, 16))
+    t1ce_small = _make_nifti_gz_bytes((32, 32, 16), fill_value=2.0)
     r_t1ce = p3_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth_header(tok),
@@ -572,7 +575,7 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
     assert r_dup_mod.json()["error"]["code"] == "modality_exists"
 
     # 3. Geometry mismatch on FLAIR -> 422 geometry_mismatch
-    flair_mismatch = _make_nifti_gz_bytes((32, 32, 15))
+    flair_mismatch = _make_nifti_gz_bytes((32, 32, 15), fill_value=1.0)
     r_mis = p3_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth_header(tok),
@@ -583,22 +586,29 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
     assert r_mis.json()["error"]["code"] == "geometry_mismatch"
 
     # 4. Matching FLAIR/T1/T2 (32x32x16) -> reference switches to FLAIR, readiness="invalid"
+    flair_small = _make_nifti_gz_bytes((32, 32, 16), fill_value=1.0)
     r_flair_small = p3_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth_header(tok),
         data={"modality": "flair"},
-        files={"file": ("flair_small.nii.gz", t1ce_small, "application/gzip")},
+        files={"file": ("flair_small.nii.gz", flair_small, "application/gzip")},
     )
     assert r_flair_small.status_code == 201
     flair_small_id = r_flair_small.json()["id"]
 
     small_ids = [t1ce_id, flair_small_id]
-    for extra_mod in ("t1", "t2"):
+    for extra_mod, extra_fill in (("t1", 3.0), ("t2", 4.0)):
         r_extra_small = p3_client.post(
             f"/api/v1/cases/{case_id}/volumes",
             headers=_auth_header(tok),
             data={"modality": extra_mod},
-            files={"file": (f"{extra_mod}_small.nii.gz", t1ce_small, "application/gzip")},
+            files={
+                "file": (
+                    f"{extra_mod}_small.nii.gz",
+                    _make_nifti_gz_bytes((32, 32, 16), fill_value=extra_fill),
+                    "application/gzip",
+                )
+            },
         )
         assert r_extra_small.status_code == 201
         small_ids.append(r_extra_small.json()["id"])
@@ -619,21 +629,22 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
             == 202
         )
 
-    brats_bytes = _make_nifti_gz_bytes((240, 240, 155), spacing=(1.0, 1.0, 1.0))
+    brats_flair = _make_nifti_gz_bytes((240, 240, 155), spacing=(1.0, 1.0, 1.0), fill_value=1.0)
     r_b_flair = p3_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth_header(tok),
         data={"modality": "flair"},
-        files={"file": ("brats_flair.nii.gz", brats_bytes, "application/gzip")},
+        files={"file": ("brats_flair.nii.gz", brats_flair, "application/gzip")},
     )
     assert r_b_flair.status_code == 201
     b_flair_id = r_b_flair.json()["id"]
 
+    brats_t1ce = _make_nifti_gz_bytes((240, 240, 155), spacing=(1.0, 1.0, 1.0), fill_value=2.0)
     r_b_t1ce = p3_client.post(
         f"/api/v1/cases/{case_id}/volumes",
         headers=_auth_header(tok),
         data={"modality": "t1ce"},
-        files={"file": ("brats_t1ce.nii.gz", brats_bytes, "application/gzip")},
+        files={"file": ("brats_t1ce.nii.gz", brats_t1ce, "application/gzip")},
     )
     assert r_b_t1ce.status_code == 201
 
@@ -641,12 +652,15 @@ def test_qa_file_volume_lifecycle_geometry_mismatch_and_ops_lock(
     assert c_partial["readiness"] == "missing_inputs"
     assert c_partial["can_run_inference"] is False
 
-    for extra_mod in ("t1", "t2"):
+    for extra_mod, extra_fill in (("t1", 3.0), ("t2", 4.0)):
+        extra_bytes = _make_nifti_gz_bytes(
+            (240, 240, 155), spacing=(1.0, 1.0, 1.0), fill_value=extra_fill
+        )
         r_extra = p3_client.post(
             f"/api/v1/cases/{case_id}/volumes",
             headers=_auth_header(tok),
             data={"modality": extra_mod},
-            files={"file": (f"brats_{extra_mod}.nii.gz", brats_bytes, "application/gzip")},
+            files={"file": (f"brats_{extra_mod}.nii.gz", extra_bytes, "application/gzip")},
         )
         assert r_extra.status_code == 201
 
@@ -1498,8 +1512,8 @@ def test_concurrent_four_modality_upload_succeeds_and_reports_server_timing(
     case_id = r_case.json()["id"]
 
     payload_by_mod = {
-        mod: _make_nifti_gz_bytes((240, 240, 155), dtype=np.int16)
-        for mod in ("flair", "t1ce", "t1", "t2")
+        mod: _make_nifti_gz_bytes((240, 240, 155), dtype=np.int16, fill_value=float(idx + 1))
+        for idx, mod in enumerate(("flair", "t1ce", "t1", "t2"))
     }
     barrier = Barrier(4)
 
@@ -1530,5 +1544,79 @@ def test_concurrent_four_modality_upload_succeeds_and_reports_server_timing(
     r_case_final = p3_client.get(f"/api/v1/cases/{case_id}", headers=_auth_header(tok))
     assert r_case_final.status_code == 200
     assert r_case_final.json()["readiness"] == "ready"
+
+
+def test_duplicate_volume_content_rejected_across_modalities_and_reupload_allowed_after_delete(
+    p3_client: TestClient,
+    p3_db_session: Session,
+) -> None:
+    _seed_user(p3_db_session, username="doc_dup_vol")
+    tok = _login(p3_client, "doc_dup_vol")
+
+    pat_id = p3_client.post(
+        "/api/v1/patients",
+        headers=_auth_header(tok),
+        json={
+            "patient_code": "BN-DUP-01",
+            "full_name": "Duplicate Guard",
+            "birth_year": 1978,
+            "sex": "male",
+        },
+    ).json()["id"]
+    today_vn = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date().isoformat()
+    case_id = p3_client.post(
+        f"/api/v1/patients/{pat_id}/cases",
+        headers={**_auth_header(tok), "Idempotency-Key": str(uuid.uuid4())},
+        json={"study_date": today_vn, "notes": "Duplicate check"},
+    ).json()["id"]
+
+    shared_gz = _make_nifti_gz_bytes((16, 16, 16), fill_value=7.0, compressed=True)
+    shared_nii = _make_nifti_gz_bytes((16, 16, 16), fill_value=7.0, compressed=False)
+
+    r_flair = p3_client.post(
+        f"/api/v1/cases/{case_id}/volumes",
+        headers=_auth_header(tok),
+        data={"modality": "flair"},
+        files={"file": ("patient_flair.nii.gz", shared_gz, "application/gzip")},
+    )
+    assert r_flair.status_code == 201, r_flair.text
+    flair_id = r_flair.json()["id"]
+
+    # Identical .nii.gz under t1ce -> 422 duplicate_volume_content
+    r_dup_gz = p3_client.post(
+        f"/api/v1/cases/{case_id}/volumes",
+        headers=_auth_header(tok),
+        data={"modality": "t1ce"},
+        files={"file": ("renamed_t1ce.nii.gz", shared_gz, "application/gzip")},
+    )
+    assert r_dup_gz.status_code == 422
+    assert r_dup_gz.json()["error"]["code"] == "duplicate_volume_content"
+    assert "FLAIR" in r_dup_gz.json()["error"]["message"]
+
+    # Identical voxels saved as uncompressed .nii under t1 -> still 422 duplicate_volume_content
+    r_dup_nii = p3_client.post(
+        f"/api/v1/cases/{case_id}/volumes",
+        headers=_auth_header(tok),
+        data={"modality": "t1"},
+        files={"file": ("renamed_t1.nii", shared_nii, "application/octet-stream")},
+    )
+    assert r_dup_nii.status_code == 422
+    assert r_dup_nii.json()["error"]["code"] == "duplicate_volume_content"
+
+    # Deleting FLAIR allows uploading that volume to T1ce cleanly
+    assert (
+        p3_client.delete(
+            f"/api/v1/cases/{case_id}/volumes/{flair_id}",
+            headers=_auth_header(tok),
+        ).status_code
+        == 202
+    )
+    r_after_del = p3_client.post(
+        f"/api/v1/cases/{case_id}/volumes",
+        headers=_auth_header(tok),
+        data={"modality": "t1ce"},
+        files={"file": ("patient_t1ce.nii", shared_nii, "application/octet-stream")},
+    )
+    assert r_after_del.status_code == 201, r_after_del.text
 
 

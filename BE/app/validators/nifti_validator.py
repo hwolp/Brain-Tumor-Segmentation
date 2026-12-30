@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -82,6 +83,7 @@ class ValidatedNiftiUpload:
     datatype: str
     size_bytes: int
     sha256: str
+    content_sha256: str = ""
     stage_ms: float = 0.0
     validate_ms: float = 0.0
 
@@ -304,6 +306,83 @@ def check_geometry_compatibility(
                 }
             ],
         )
+
+
+def _format_modality_label(modality: str) -> str:
+    return "T1ce" if modality.lower() == "t1ce" else modality.upper()
+
+
+def check_duplicate_volume_content(
+    *,
+    existing_volumes: Sequence[Any],
+    incoming_sha256: str,
+    incoming_content_sha256: str,
+) -> None:
+    """Reject a case volume whose raw file or voxel hash matches an existing modality."""
+    for sibling in existing_volumes:
+        sibling_sha256 = getattr(sibling, "sha256", None)
+        sibling_content_sha256 = getattr(sibling, "content_sha256", None)
+        wire_match = bool(sibling_sha256 and incoming_sha256 and sibling_sha256 == incoming_sha256)
+        content_match = bool(
+            sibling_content_sha256
+            and incoming_content_sha256
+            and sibling_content_sha256 == incoming_content_sha256
+        )
+        if wire_match or content_match:
+            sibling_modality = str(getattr(sibling, "modality", ""))
+            label = _format_modality_label(sibling_modality)
+            raise AppError(
+                status_code=422,
+                code="duplicate_volume_content",
+                message=(
+                    f"Nội dung ảnh MRI trùng hệt với xung {label} đã tải lên của ca chụp. "
+                    "Vui lòng kiểm tra để tránh tải nhầm cùng một tệp cho hai xung khác nhau."
+                ),
+                details=[
+                    {
+                        "field": "file",
+                        "reason": (
+                            f"Duplicate MRI content matches existing modality '{sibling_modality}'"
+                        ),
+                        "type": "duplicate_volume_content",
+                        "matched_modality": sibling_modality,
+                    }
+                ],
+            )
+
+
+def check_duplicate_benchmark_volumes(
+    volumes_by_modality: Sequence[tuple[str, ValidatedNiftiUpload]],
+) -> None:
+    """Reject a benchmark upload batch if any two MRI modalities contain identical image data."""
+    seen_wire: dict[str, str] = {}
+    seen_content: dict[str, str] = {}
+    for modality, validated in volumes_by_modality:
+        matched = seen_wire.get(validated.sha256)
+        if matched is None and validated.content_sha256:
+            matched = seen_content.get(validated.content_sha256)
+        if matched is not None:
+            cur_label = _format_modality_label(modality)
+            prev_label = _format_modality_label(matched)
+            raise AppError(
+                status_code=422,
+                code="duplicate_volume_content",
+                message=(
+                    f"Xung {cur_label} có nội dung ảnh MRI trùng hệt với xung {prev_label}. "
+                    "Vui lòng kiểm tra để tránh chọn nhầm cùng một tệp cho hai xung khác nhau."
+                ),
+                details=[
+                    {
+                        "field": modality,
+                        "reason": f"Duplicate MRI content matches modality '{matched}'",
+                        "type": "duplicate_volume_content",
+                        "matched_modality": matched,
+                    }
+                ],
+            )
+        seen_wire[validated.sha256] = modality
+        if validated.content_sha256:
+            seen_content[validated.content_sha256] = modality
 
 
 def _detect_nifti_extension(filename: str | None) -> tuple[bool, str]:
@@ -690,7 +769,7 @@ def _inspect_nifti_stream(
     *,
     is_gzip: bool,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
-) -> tuple[list[int], list[float], list[list[float]], str, str]:
+) -> tuple[list[int], list[float], list[list[float]], str, str, str]:
     """Validate a staged .nii or .nii.gz in a single streaming pass with zero temp files."""
     raw_file_size = 0
     if is_gzip:
@@ -765,12 +844,23 @@ def _inspect_nifti_stream(
         )
         needs_voxel_scan = (dtype.kind == "f") or needs_scaled_check
 
+        canonical_dtype = dtype.newbyteorder("<") if dtype.itemsize > 1 else dtype
+        norm_slope = 0.0 if slope == 0.0 else float(slope)
+        norm_inter = 0.0 if inter == 0.0 else float(inter)
+        content_digest = hashlib.sha256()
+        content_digest.update(
+            f"nifti-voxel-v1|shape={','.join(map(str, shape))}|dtype={canonical_dtype.str}"
+            f"|slope={norm_slope!r}|inter={norm_inter!r}|".encode("ascii")
+        )
+        needs_byteswap = dtype.itemsize > 1 and dtype != canonical_dtype
+        hash_rem = b""
+
         itemsize = max(1, int(dtype.itemsize))
         rem = b""
 
         def _process_chunk(chunk_start: int, chunk_bytes: bytes) -> None:
-            nonlocal rem
-            if not needs_voxel_scan or not chunk_bytes:
+            nonlocal rem, hash_rem
+            if not chunk_bytes:
                 return
             chunk_end = chunk_start + len(chunk_bytes)
             overlap_start = max(chunk_start, vox_start)
@@ -778,6 +868,24 @@ def _inspect_nifti_stream(
             if overlap_start >= overlap_end:
                 return
             piece = chunk_bytes[overlap_start - chunk_start : overlap_end - chunk_start]
+            if needs_byteswap:
+                h_data = hash_rem + piece if hash_rem else piece
+                h_rem_len = len(h_data) % itemsize
+                if h_rem_len:
+                    aligned_hash = h_data[:-h_rem_len]
+                    hash_rem = h_data[-h_rem_len:]
+                else:
+                    aligned_hash = h_data
+                    hash_rem = b""
+                if aligned_hash:
+                    content_digest.update(
+                        np.frombuffer(aligned_hash, dtype=dtype).byteswap().tobytes()
+                    )
+            else:
+                content_digest.update(piece)
+
+            if not needs_voxel_scan:
+                return
             data = rem + piece if rem else piece
             rem_len = len(data) % itemsize
             if rem_len:
@@ -831,6 +939,7 @@ def _inspect_nifti_stream(
             [[float(cell) for cell in row] for row in affine_mm.tolist()],
             orientation,
             str(dtype),
+            content_digest.hexdigest(),
         )
 
 
@@ -840,7 +949,7 @@ def _decompress_and_inspect_sync(
     staging_root: Path,  # retained for call-site compatibility
     is_gzip: bool,
     max_decompressed_bytes: int,
-) -> tuple[list[int], list[float], list[list[float]], str, str]:
+) -> tuple[list[int], list[float], list[list[float]], str, str, str]:
     _ = staging_root
     try:
         return _inspect_nifti_stream(
@@ -871,7 +980,7 @@ async def validate_and_stage_nifti_upload(
     stage_ms = (time.perf_counter() - t_stage_start) * 1000.0
 
     t_val_start = time.perf_counter()
-    shape, spacing_mm, affine, orientation, datatype = await asyncio.to_thread(
+    shape, spacing_mm, affine, orientation, datatype, content_sha256 = await asyncio.to_thread(
         _decompress_and_inspect_sync,
         staged_path=staged_path,
         staging_root=storage.staging_root,
@@ -890,6 +999,7 @@ async def validate_and_stage_nifti_upload(
         datatype=datatype,
         size_bytes=staged_file.size_bytes,
         sha256=staged_file.sha256,
+        content_sha256=content_sha256,
         stage_ms=stage_ms,
         validate_ms=validate_ms,
     )

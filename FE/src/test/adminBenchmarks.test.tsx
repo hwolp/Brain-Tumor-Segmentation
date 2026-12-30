@@ -237,6 +237,83 @@ describe('AdminBenchmarksPage & Route Guard', () => {
       screen.getByText(/Đã chọn: BraTS20_Training_042_seg\.nii\.gz/i),
     ).toBeInTheDocument();
   });
+
+  it('warns on filename modality mismatches, swaps slots with auto-reassign, supports manual confirmation, and blocks duplicate file selection', async () => {
+    const user = userEvent.setup();
+    renderBenchmarks();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('option', { name: /worker-local-01/i }),
+      ).toBeInTheDocument();
+    });
+
+    const titleInput = screen.getByLabelText(/Tên bài kiểm định/i);
+    const submitBtn = screen.getByRole('button', { name: /Chạy kiểm định AI/i });
+    const flairInput = screen.getByLabelText(/Xung FLAIR/i) as HTMLInputElement;
+    const t1ceInput = screen.getByLabelText(/Xung T1ce/i) as HTMLInputElement;
+    const t1Input = screen.getByLabelText(/Xung T1 \(/i) as HTMLInputElement;
+    const t2Input = screen.getByLabelText(/Xung T2 \(/i) as HTMLInputElement;
+    const gtInput = screen.getByLabelText(/Nhãn chuẩn bác sĩ/i) as HTMLInputElement;
+
+    await user.type(titleInput, 'Guard Swap Test');
+    await user.upload(flairInput, new File(['f'], 'case_01_flair.nii.gz'));
+    await user.upload(t1ceInput, new File(['1'], 'case_01_t1.nii.gz'));
+    await user.upload(t1Input, new File(['c'], 'case_01_t1ce.nii.gz'));
+    await user.upload(t2Input, new File(['2'], 'case_01_t2.nii.gz'));
+    await user.upload(gtInput, new File(['s'], 'case_01_seg.nii.gz'));
+
+    // Mismatch alert shown and submit disabled
+    expect(
+      screen.getByText('Cảnh báo có thể chọn nhầm xung MRI'),
+    ).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    // Auto-reassign swaps T1 <-> T1ce cleanly and enables submit
+    await user.click(
+      screen.getByRole('button', { name: 'Tự sắp xếp lại đúng ô' }),
+    );
+    expect(
+      screen.queryByText('Cảnh báo có thể chọn nhầm xung MRI'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Đã chọn: case_01_t1ce\.nii\.gz/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Đã chọn: case_01_t1\.nii\.gz/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(submitBtn).toBeEnabled();
+    });
+
+    // Collision / un-swappable mismatch requires checkbox confirmation
+    await user.upload(t1Input, new File(['2b'], 'case_02_t2.nii.gz'));
+    expect(
+      screen.getByText('Cảnh báo có thể chọn nhầm xung MRI'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Tự sắp xếp lại đúng ô' }),
+    ).not.toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    await user.click(
+      screen.getByLabelText(/Tôi đã kiểm tra và xác nhận các tệp đã chọn đúng xung/i),
+    );
+    await waitFor(() => {
+      expect(submitBtn).toBeEnabled();
+    });
+
+    // Exact same File selected for both FLAIR and T1ce -> error alert and submit stays disabled
+    const sharedFlair = new File(['same'], 'scan_flair.nii.gz', {
+      lastModified: 9999,
+    });
+    await user.upload(flairInput, sharedFlair);
+    await user.upload(t1ceInput, sharedFlair);
+    expect(
+      screen.getByText('Phát hiện chọn trùng tệp giữa các ô'),
+    ).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+  });
 });
 
 describe('BenchmarkComparisonPanel error map zoom & pan', () => {

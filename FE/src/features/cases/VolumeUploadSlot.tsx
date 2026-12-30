@@ -11,6 +11,7 @@ import {
   formatTransferSpeed,
   type UploadPhase,
 } from '@/shared/api/networkConfig';
+import { formatModalityLabel } from '@/shared/api/niftiUploadPrep';
 import type { VolumeDto, VolumeModality } from '@/shared/api/types';
 import { cn } from '@/shared/lib/cn';
 import { Alert, Button, StatusBadge } from '@/shared/ui';
@@ -19,6 +20,12 @@ import { getVolumeValidationMeta } from './statusMappings';
 export type SlotUploadState =
   | { status: 'idle' }
   | { status: 'seg_warning'; file: File }
+  | {
+      status: 'modality_mismatch_warning';
+      file: File;
+      detectedModality: VolumeModality;
+      canMoveToDetectedSlot: boolean;
+    }
   | { status: 'queued'; file: File }
   | {
       status: 'uploading';
@@ -50,6 +57,11 @@ export interface VolumeUploadSlotProps {
   lockReason: string | null;
   onSelectFile: (modality: VolumeModality, file: File) => void;
   onConfirmSegUpload: (modality: VolumeModality) => void;
+  onConfirmMismatchUpload: (modality: VolumeModality) => void;
+  onMoveMismatchToDetectedSlot: (
+    fromModality: VolumeModality,
+    toModality: VolumeModality,
+  ) => void;
   onDismissSlotState: (modality: VolumeModality) => void;
   onCancelUpload: (modality: VolumeModality) => void;
   onRequestDeleteVolume: (volume: VolumeDto) => void;
@@ -64,6 +76,8 @@ export function VolumeUploadSlot({
   lockReason,
   onSelectFile,
   onConfirmSegUpload,
+  onConfirmMismatchUpload,
+  onMoveMismatchToDetectedSlot,
   onDismissSlotState,
   onCancelUpload,
   onRequestDeleteVolume,
@@ -221,6 +235,55 @@ export function VolumeUploadSlot({
                     onClick={() => onConfirmSegUpload(modality)}
                   >
                     Vẫn tải lên để máy chủ kiểm tra
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onDismissSlotState(modality)}
+                  >
+                    Chọn tệp khác
+                  </Button>
+                </div>
+              }
+            />
+          )}
+
+          {uploadState.status === 'modality_mismatch_warning' && (
+            <Alert
+              variant="warning"
+              title={`Cảnh báo có thể chọn nhầm xung (${formatModalityLabel(uploadState.detectedModality)})`}
+              description={`Tên tệp "${uploadState.file.name}" khớp với xung ${formatModalityLabel(uploadState.detectedModality)}, nhưng bạn đang tải vào ô ${formatModalityLabel(modality)}.${
+                uploadState.canMoveToDetectedSlot
+                  ? ''
+                  : ` Ô ${formatModalityLabel(uploadState.detectedModality)} hiện đã có tệp hoặc đang tải lên.`
+              }`}
+              action={
+                <div className="flex flex-wrap gap-2">
+                  {uploadState.canMoveToDetectedSlot && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      onClick={() =>
+                        onMoveMismatchToDetectedSlot(
+                          modality,
+                          uploadState.detectedModality,
+                        )
+                      }
+                    >
+                      Chuyển sang ô {formatModalityLabel(uploadState.detectedModality)}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={
+                      uploadState.canMoveToDetectedSlot ? 'outline' : 'primary'
+                    }
+                    onClick={() => onConfirmMismatchUpload(modality)}
+                  >
+                    Vẫn tải lên ô {formatModalityLabel(modality)}
                   </Button>
                   <Button
                     type="button"
