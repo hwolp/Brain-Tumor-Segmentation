@@ -1,11 +1,12 @@
 import { QueryClient } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/app/auth-store';
 import { AppProviders } from '@/app/providers';
 import { AppRoutes } from '@/app/router';
+import { BenchmarkComparisonPanel } from '@/features/admin/BenchmarkComparisonPanel';
 import {
   computeAutoWindowLevel,
   computeErrorMapVolume,
@@ -15,8 +16,11 @@ import {
   ERROR_CODE_NONE,
   ERROR_CODE_TP,
 } from '@/features/admin/benchmarkErrorMap';
+import * as endpoints from '@/shared/api/endpoints';
 import { FIXTURE_USERS } from '@/shared/api/fixtures';
 import { createAppQueryClient } from '@/shared/api/queryClient';
+import type { AdminBenchmarkDetailDto } from '@/shared/api/types';
+import { serializeNiftiMask } from '@/viewer-adapter';
 
 function createTestClient(): QueryClient {
   const client = createAppQueryClient();
@@ -232,5 +236,145 @@ describe('AdminBenchmarksPage & Route Guard', () => {
     expect(
       screen.getByText(/Đã chọn: BraTS20_Training_042_seg\.nii\.gz/i),
     ).toBeInTheDocument();
+  });
+});
+
+describe('BenchmarkComparisonPanel error map zoom & pan', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('supports zoom buttons, Ctrl+Wheel zoom, 1:1 reset, and syncs zoom with side-by-side view', async () => {
+    const user = userEvent.setup();
+    const shape: [number, number, number] = [4, 4, 2];
+    const affine = [
+      [1, 0, 0, 0],
+      [0, 1, 0, 0],
+      [0, 0, 1, 0],
+      [0, 0, 0, 1],
+    ];
+    const geometry = {
+      shape,
+      spacingMm: [1, 1, 1] as [number, number, number],
+      affine,
+      orientation: 'RAS',
+    };
+    const total = shape[0] * shape[1] * shape[2];
+    const mri = new Uint8Array(total).fill(50);
+    const gt = new Uint8Array(total);
+    const pred = new Uint8Array(total);
+    gt[0] = 1;
+    pred[0] = 1;
+    pred[1] = 2;
+
+    const [mriBytes, gtBytes, predBytes] = await Promise.all([
+      serializeNiftiMask(mri, geometry, { gzip: false }),
+      serializeNiftiMask(gt, geometry, { gzip: false }),
+      serializeNiftiMask(pred, geometry, { gzip: false }),
+    ]);
+
+    vi.spyOn(endpoints, 'downloadAdminBenchmarkArtifactBuffer').mockImplementation(
+      async (_id, artifact) => {
+        const src =
+          artifact === 'gt_mask'
+            ? gtBytes
+            : artifact === 'pred_mask'
+              ? predBytes
+              : mriBytes;
+        return src.slice().buffer;
+      },
+    );
+
+    const detail: AdminBenchmarkDetailDto = {
+      id: '90000000-0000-4000-8000-000000000099',
+      title: 'Zoom Test Benchmark',
+      notes: null,
+      target_worker_id: 'worker-local-01',
+      executed_worker_id: 'worker-local-01',
+      worker_device_type: 'GPU',
+      model_version_id: 'tda-test:v1',
+      state: 'succeeded',
+      stage: 'done',
+      completed_slices: 2,
+      total_slices: 2,
+      error_code: null,
+      mean_dice_brats: 0.9,
+      wt_dice: 0.9,
+      tc_dice: 0.9,
+      et_dice: 0.9,
+      inference_duration_ms: 1000,
+      created_at: '2026-05-15T09:15:00Z',
+      started_at: '2026-05-15T09:15:02Z',
+      finished_at: '2026-05-15T09:15:03Z',
+      shape,
+      spacing_mm: [1, 1, 1],
+      affine,
+      metrics: null,
+      coverage: null,
+      has_pred_mask: true,
+      has_t1: false,
+      has_t2: false,
+      created_by_username: 'adminops',
+    };
+
+    render(<BenchmarkComparisonPanel detail={detail} fixtureMode={false} />);
+
+    await user.click(
+      screen.getByRole('button', { name: 'Xem lát cắt đối chiếu trực quan' }),
+    );
+    await user.click(
+      await screen.findByRole('button', { name: 'Bản đồ sai khác (TP / FP / FN)' }),
+    );
+
+    const pane = await screen.findByTestId('benchmark-error-map-pane');
+    const canvas = within(pane).getByLabelText(
+      'Bản đồ sai khác AI so với nhãn bác sĩ',
+    );
+    const zoomInBtn = within(pane).getByRole('button', {
+      name: 'Phóng to Bản đồ sai khác (TP / FP / FN)',
+    });
+    const zoomOutBtn = within(pane).getByRole('button', {
+      name: 'Thu nhỏ Bản đồ sai khác (TP / FP / FN)',
+    });
+    const resetBtn = within(pane).getByRole('button', {
+      name: 'Đặt lại góc nhìn Bản đồ sai khác (TP / FP / FN)',
+    });
+
+    expect(zoomOutBtn).toBeInTheDocument();
+    expect(within(pane).getByText('1.0x')).toBeInTheDocument();
+
+    await user.click(zoomInBtn);
+    expect(within(pane).getByText('1.1x')).toBeInTheDocument();
+    expect(canvas.style.transform).toContain('scale(1.15)');
+
+    fireEvent.wheel(canvas, { deltaY: -100, ctrlKey: true });
+    expect(within(pane).getByText('1.3x')).toBeInTheDocument();
+    expect(canvas.style.transform).toContain('scale(1.3)');
+
+    // Zoom state stays synced when switching back to side-by-side view
+    await user.click(
+      screen.getByRole('button', { name: 'So sánh song song (GT vs AI)' }),
+    );
+    expect(screen.getAllByText('1.3x')).toHaveLength(2);
+    const gtCanvas = screen.getByLabelText('Nhãn bác sĩ (Ground Truth)');
+    expect(gtCanvas.style.transform).toContain('scale(1.3)');
+
+    // Switch back to error map and reset to 1:1
+    await user.click(
+      screen.getByRole('button', { name: 'Bản đồ sai khác (TP / FP / FN)' }),
+    );
+    await user.click(
+      within(screen.getByTestId('benchmark-error-map-pane')).getByRole('button', {
+        name: 'Đặt lại góc nhìn Bản đồ sai khác (TP / FP / FN)',
+      }),
+    );
+    const resetCanvas = screen.getByLabelText(
+      'Bản đồ sai khác AI so với nhãn bác sĩ',
+    );
+    expect(
+      within(screen.getByTestId('benchmark-error-map-pane')).getByText('1.0x'),
+    ).toBeInTheDocument();
+    expect(resetCanvas.style.transform).toContain('translate(0px, 0px) scale(1)');
+    expect(resetBtn).toBeDefined();
   });
 });

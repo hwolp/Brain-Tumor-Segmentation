@@ -17,9 +17,16 @@ import {
   type ViewerWindowLevel,
 } from '@/viewer-adapter';
 
+export interface CustomMaskOverlayEntry {
+  rgba: readonly [number, number, number];
+  shortName: string;
+  visible: boolean;
+}
+
 export interface SliceCanvasPaneProps {
   title: string;
   testId?: string;
+  canvasAriaLabel?: string;
   plane: SlicePlaneType;
   sliceIndex: number | null;
   shape: readonly [number, number, number];
@@ -33,6 +40,7 @@ export interface SliceCanvasPaneProps {
   brushRadius?: number;
   maskOpacityPercent: number;
   visibleLabels: Record<BraTSEditableLabelId, boolean>;
+  customMaskPalette?: Readonly<Record<number, CustomMaskOverlayEntry>>;
   windowLevel: ViewerWindowLevel;
   zoomLevel: number;
   panOffset: ViewerPanOffset;
@@ -122,6 +130,7 @@ interface PendingViewPress {
 export function SliceCanvasPane({
   title,
   testId,
+  canvasAriaLabel,
   plane,
   sliceIndex,
   shape,
@@ -135,6 +144,7 @@ export function SliceCanvasPane({
   brushRadius = 3,
   maskOpacityPercent,
   visibleLabels,
+  customMaskPalette,
   windowLevel,
   zoomLevel,
   panOffset,
@@ -389,16 +399,27 @@ export function SliceCanvasPane({
         let b = gray;
 
         if (showMask && maskBuffer && maskAlpha > 0) {
-          const labelVal = (maskBuffer[flatIdx] ?? 0) as BraTSLabelId;
-          if (
-            labelVal !== 0 &&
-            (labelVal === 1 || labelVal === 2 || labelVal === 4) &&
-            visibleLabels[labelVal]
-          ) {
-            const rgba = BRATS_LABELS[labelVal].rgba;
-            r = Math.round(r * (1 - maskAlpha) + rgba[0] * maskAlpha);
-            g = Math.round(g * (1 - maskAlpha) + rgba[1] * maskAlpha);
-            b = Math.round(b * (1 - maskAlpha) + rgba[2] * maskAlpha);
+          const rawMaskVal = maskBuffer[flatIdx] ?? 0;
+          if (customMaskPalette) {
+            const entry = customMaskPalette[rawMaskVal];
+            if (entry?.visible) {
+              const [cr, cg, cb] = entry.rgba;
+              r = Math.round(r * (1 - maskAlpha) + cr * maskAlpha);
+              g = Math.round(g * (1 - maskAlpha) + cg * maskAlpha);
+              b = Math.round(b * (1 - maskAlpha) + cb * maskAlpha);
+            }
+          } else {
+            const labelVal = rawMaskVal as BraTSLabelId;
+            if (
+              labelVal !== 0 &&
+              (labelVal === 1 || labelVal === 2 || labelVal === 4) &&
+              visibleLabels[labelVal]
+            ) {
+              const rgba = BRATS_LABELS[labelVal].rgba;
+              r = Math.round(r * (1 - maskAlpha) + rgba[0] * maskAlpha);
+              g = Math.round(g * (1 - maskAlpha) + rgba[1] * maskAlpha);
+              b = Math.round(b * (1 - maskAlpha) + rgba[2] * maskAlpha);
+            }
           }
         }
 
@@ -437,6 +458,7 @@ export function SliceCanvasPane({
     showMask,
     maskOpacityPercent,
     visibleLabels,
+    customMaskPalette,
     windowLevel,
     crosshairVoxel,
     renderRevision,
@@ -746,13 +768,20 @@ export function SliceCanvasPane({
     const [vx, vy, vz] = inspectedVoxel;
     const flatIdx = voxelCoordToFlatIndex(vx, vy, vz, shape);
     const intensity = Math.round(mriBuffer[flatIdx] ?? 0);
-    const maskVal = maskBuffer ? ((maskBuffer[flatIdx] ?? 0) as BraTSLabelId) : 0;
-    const labelText =
-      maskVal === 1 || maskVal === 2 || maskVal === 4
-        ? BRATS_LABELS[maskVal].shortName
-        : null;
+    const rawMaskVal = maskBuffer ? (maskBuffer[flatIdx] ?? 0) : 0;
+    let labelText: string | null = null;
+    if (customMaskPalette) {
+      const entry = customMaskPalette[rawMaskVal];
+      labelText = entry?.visible ? entry.shortName : null;
+    } else {
+      const maskVal = rawMaskVal as BraTSLabelId;
+      labelText =
+        maskVal === 1 || maskVal === 2 || maskVal === 4
+          ? BRATS_LABELS[maskVal].shortName
+          : null;
+    }
     return { vx, vy, vz, intensity, labelText };
-  }, [inspectedVoxel, mriBuffer, maskBuffer, shape, renderRevision]);
+  }, [inspectedVoxel, mriBuffer, maskBuffer, shape, customMaskPalette, renderRevision]);
 
   const brushHexColor =
     activeTool === 'erase'
@@ -927,7 +956,7 @@ export function SliceCanvasPane({
               ref={canvasRef}
               width={axes.colDim}
               height={axes.rowDim}
-              aria-label={title}
+              aria-label={canvasAriaLabel ?? title}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerLeave={handlePointerLeave}

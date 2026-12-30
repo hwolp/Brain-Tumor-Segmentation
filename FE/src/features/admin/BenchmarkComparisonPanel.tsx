@@ -16,9 +16,7 @@ import { Alert, Button, StatusBadge } from '@/shared/ui';
 import {
   clampSliceIndex,
   parseNiftiVolume,
-  planeDisplayPointToVoxelCoord,
   resolvePlaneAxes,
-  voxelCoordToFlatIndex,
   type SlicePlaneType,
 } from '@/viewer-adapter';
 import { SliceCanvasPane } from '@/features/viewer/SliceCanvasPane';
@@ -51,137 +49,6 @@ function toUint8Mask(data: Float32Array): Uint8Array {
     out[i] = Math.max(0, Math.min(255, Math.round(data[i] ?? 0)));
   }
   return out;
-}
-
-interface BenchmarkErrorMapCanvasProps {
-  plane: SlicePlaneType;
-  sliceIndex: number;
-  shape: readonly [number, number, number];
-  affine: number[][] | null | undefined;
-  mriBuffer: Float32Array;
-  errorMapBuffer: Uint8Array;
-  opacityPercent: number;
-  visibleClasses: { tp: boolean; fp: boolean; fn: boolean };
-  onWheelSlice: (delta: number) => void;
-}
-
-function BenchmarkErrorMapCanvas({
-  plane,
-  sliceIndex,
-  shape,
-  affine,
-  mriBuffer,
-  errorMapBuffer,
-  opacityPercent,
-  visibleClasses,
-  onWheelSlice,
-}: BenchmarkErrorMapCanvasProps) {
-  const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
-  const axes = React.useMemo(
-    () => resolvePlaneAxes(plane, affine, shape),
-    [plane, affine, shape],
-  );
-  const windowLevel = React.useMemo(
-    () => computeAutoWindowLevel(mriBuffer),
-    [mriBuffer],
-  );
-
-  React.useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const { colDim, rowDim } = axes;
-    if (canvas.width !== colDim || canvas.height !== rowDim) {
-      canvas.width = colDim;
-      canvas.height = rowDim;
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const imageData = ctx.createImageData(colDim, rowDim);
-    const pixels = imageData.data;
-    const clampedSlice = clampSliceIndex(sliceIndex, axes.totalSlices);
-    const wlMin = windowLevel.center - windowLevel.width / 2;
-    const wlInvWidth = windowLevel.width > 0 ? 255 / windowLevel.width : 1;
-    const alpha = Math.min(1, Math.max(0, opacityPercent / 100));
-
-    for (let dy = 0; dy < rowDim; dy += 1) {
-      const rowBase = dy * colDim;
-      for (let dx = 0; dx < colDim; dx += 1) {
-        const coord = planeDisplayPointToVoxelCoord(
-          plane,
-          dx,
-          dy,
-          clampedSlice,
-          affine,
-          shape,
-        );
-        const flat = voxelCoordToFlatIndex(coord[0], coord[1], coord[2], shape);
-        const rawVal = mriBuffer[flat] ?? 0;
-        const gray = Math.min(
-          255,
-          Math.max(0, Math.round((rawVal - wlMin) * wlInvWidth)),
-        );
-        let r = gray;
-        let g = gray;
-        let b = gray;
-
-        const errCode = errorMapBuffer[flat] ?? 0;
-        const shouldDraw =
-          (errCode === ERROR_CODE_TP && visibleClasses.tp) ||
-          (errCode === ERROR_CODE_FP && visibleClasses.fp) ||
-          (errCode === ERROR_CODE_FN && visibleClasses.fn);
-
-        if (shouldDraw && alpha > 0 && (errCode === 1 || errCode === 2 || errCode === 3)) {
-          const [cr, cg, cb] = ERROR_MAP_COLORS[errCode];
-          r = Math.round(r * (1 - alpha) + cr * alpha);
-          g = Math.round(g * (1 - alpha) + cg * alpha);
-          b = Math.round(b * (1 - alpha) + cb * alpha);
-        }
-
-        const off = (rowBase + dx) * 4;
-        pixels[off] = r;
-        pixels[off + 1] = g;
-        pixels[off + 2] = b;
-        pixels[off + 3] = 255;
-      }
-    }
-    ctx.putImageData(imageData, 0, 0);
-  }, [
-    axes,
-    plane,
-    sliceIndex,
-    shape,
-    affine,
-    mriBuffer,
-    errorMapBuffer,
-    opacityPercent,
-    visibleClasses,
-    windowLevel,
-  ]);
-
-  return (
-    <div
-      className="flex flex-col overflow-hidden rounded-[var(--radius-inner)] border border-[var(--viewer-border)] bg-[var(--viewer-bg)]"
-      onWheel={(e) => {
-        onWheelSlice(e.deltaY > 0 ? 1 : -1);
-      }}
-    >
-      <div className="flex items-center justify-between border-b border-[var(--viewer-border)] px-3 py-2 text-xs text-[var(--viewer-text)]">
-        <span className="font-medium">Bản đồ sai khác (TP / FP / FN)</span>
-        <span className="tabular-nums opacity-80">
-          Lát {clampedDisplay(sliceIndex, axes.totalSlices)}/{axes.totalSlices}
-        </span>
-      </div>
-      <div className="flex min-h-[340px] items-center justify-center p-3">
-        <canvas
-          ref={canvasRef}
-          aria-label="Bản đồ sai khác AI so với nhãn bác sĩ"
-          className="max-h-[420px] max-w-full object-contain"
-          style={{ imageRendering: 'pixelated' }}
-        />
-      </div>
-    </div>
-  );
 }
 
 function clampedDisplay(sliceIndex: number, total: number): number {
@@ -373,6 +240,49 @@ export function BenchmarkComparisonPanel({
       buffers.affine,
     );
   }, [buffers, errorMapBuffer, plane, sliceIndex]);
+
+  const errorMapPalette = React.useMemo(
+    () => ({
+      [ERROR_CODE_TP]: {
+        rgba: ERROR_MAP_COLORS[ERROR_CODE_TP],
+        shortName: 'TP (trùng khớp)',
+        visible: visibleErrorClasses.tp,
+      },
+      [ERROR_CODE_FP]: {
+        rgba: ERROR_MAP_COLORS[ERROR_CODE_FP],
+        shortName: 'FP (đoán thừa)',
+        visible: visibleErrorClasses.fp,
+      },
+      [ERROR_CODE_FN]: {
+        rgba: ERROR_MAP_COLORS[ERROR_CODE_FN],
+        shortName: 'FN (bỏ sót)',
+        visible: visibleErrorClasses.fn,
+      },
+    }),
+    [visibleErrorClasses],
+  );
+
+  const handleWheelSlice = React.useCallback(
+    (delta: number) => {
+      setSliceIndex((prev) => clampSliceIndex(prev + delta, planeAxes.totalSlices));
+    },
+    [planeAxes.totalSlices],
+  );
+
+  const handleZoomDelta = React.useCallback((delta: number) => {
+    setZoomLevel((prev) =>
+      Math.min(6, Math.max(0.5, Number((prev + delta).toFixed(2)))),
+    );
+  }, []);
+
+  const handlePanDelta = React.useCallback((dx: number, dy: number) => {
+    setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+  }, []);
+
+  const handleResetView = React.useCallback(() => {
+    setZoomLevel(1);
+    setPanOffset({ x: 0, y: 0 });
+  }, []);
 
   const stateMeta = getJobStateMeta(detail.state);
   const metrics = detail.metrics;
@@ -728,21 +638,10 @@ export function BenchmarkComparisonPanel({
                   panOffset={panOffset}
                   crosshairVoxel={null}
                   renderRevision={0}
-                  onWheelSlice={(delta) =>
-                    setSliceIndex((prev) =>
-                      clampSliceIndex(prev + delta, planeAxes.totalSlices),
-                    )
-                  }
-                  onZoomDelta={(delta) =>
-                    setZoomLevel((prev) => Math.min(4, Math.max(0.5, prev + delta)))
-                  }
-                  onPanDelta={(dx, dy) =>
-                    setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }))
-                  }
-                  onResetView={() => {
-                    setZoomLevel(1);
-                    setPanOffset({ x: 0, y: 0 });
-                  }}
+                  onWheelSlice={handleWheelSlice}
+                  onZoomDelta={handleZoomDelta}
+                  onPanDelta={handlePanDelta}
+                  onResetView={handleResetView}
                 />
                 <SliceCanvasPane
                   title="AI dự đoán (Predicted)"
@@ -762,21 +661,10 @@ export function BenchmarkComparisonPanel({
                   panOffset={panOffset}
                   crosshairVoxel={null}
                   renderRevision={0}
-                  onWheelSlice={(delta) =>
-                    setSliceIndex((prev) =>
-                      clampSliceIndex(prev + delta, planeAxes.totalSlices),
-                    )
-                  }
-                  onZoomDelta={(delta) =>
-                    setZoomLevel((prev) => Math.min(4, Math.max(0.5, prev + delta)))
-                  }
-                  onPanDelta={(dx, dy) =>
-                    setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }))
-                  }
-                  onResetView={() => {
-                    setZoomLevel(1);
-                    setPanOffset({ x: 0, y: 0 });
-                  }}
+                  onWheelSlice={handleWheelSlice}
+                  onZoomDelta={handleZoomDelta}
+                  onPanDelta={handlePanDelta}
+                  onResetView={handleResetView}
                 />
               </div>
             </>
@@ -841,21 +729,35 @@ export function BenchmarkComparisonPanel({
                   </div>
                 </div>
 
-                <BenchmarkErrorMapCanvas
-                  plane={plane}
-                  sliceIndex={sliceIndex}
-                  shape={buffers.shape}
-                  affine={buffers.affine}
-                  mriBuffer={activeMriBuffer}
-                  errorMapBuffer={errorMapBuffer}
-                  opacityPercent={opacityPercent}
-                  visibleClasses={visibleErrorClasses}
-                  onWheelSlice={(delta) =>
-                    setSliceIndex((prev) =>
-                      clampSliceIndex(prev + delta, planeAxes.totalSlices),
-                    )
-                  }
-                />
+                <div className="h-[460px] sm:h-[560px]">
+                  <SliceCanvasPane
+                    title="Bản đồ sai khác (TP / FP / FN)"
+                    testId="benchmark-error-map-pane"
+                    canvasAriaLabel="Bản đồ sai khác AI so với nhãn bác sĩ"
+                    fillContainer
+                    plane={plane}
+                    sliceIndex={sliceIndex}
+                    shape={buffers.shape}
+                    affine={buffers.affine}
+                    mriBuffer={activeMriBuffer}
+                    maskBuffer={errorMapBuffer}
+                    customMaskPalette={errorMapPalette}
+                    showMask
+                    editable={false}
+                    activeTool="view"
+                    maskOpacityPercent={opacityPercent}
+                    visibleLabels={visibleLabels}
+                    windowLevel={autoWindowLevel}
+                    zoomLevel={zoomLevel}
+                    panOffset={panOffset}
+                    crosshairVoxel={null}
+                    renderRevision={0}
+                    onWheelSlice={handleWheelSlice}
+                    onZoomDelta={handleZoomDelta}
+                    onPanDelta={handlePanDelta}
+                    onResetView={handleResetView}
+                  />
+                </div>
               </div>
             )
           )}
