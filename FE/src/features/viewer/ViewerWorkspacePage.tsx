@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
   Download,
   Eraser,
   Eye,
@@ -192,6 +193,7 @@ export function ViewerWorkspacePage() {
   const panOffset = useViewerStore((s) => s.panOffset);
   const windowLevel = useViewerStore((s) => s.windowLevel);
   const crosshairVoxel = useViewerStore((s) => s.crosshairVoxel);
+  const showCrosshair = useViewerStore((s) => s.showCrosshair);
 
   const setCaseContext = useViewerStore((s) => s.setCaseContext);
   const setActiveVersionId = useViewerStore((s) => s.setActiveVersionId);
@@ -209,6 +211,7 @@ export function ViewerWorkspacePage() {
   const setPanOffset = useViewerStore((s) => s.setPanOffset);
   const setWindowLevel = useViewerStore((s) => s.setWindowLevel);
   const setCrosshairVoxel = useViewerStore((s) => s.setCrosshairVoxel);
+  const toggleCrosshair = useViewerStore((s) => s.toggleCrosshair);
   const resetViewportTransform = useViewerStore((s) => s.resetViewportTransform);
 
   const [viewportWidth, setViewportWidth] = React.useState<number>(() =>
@@ -1147,7 +1150,7 @@ export function ViewerWorkspacePage() {
     dirtyExportModalOpen ||
     dirtyPrintModalOpen;
 
-  // Phím tắt chuyển lát (ArrowLeft/Right/Up/Down), Undo/Redo (Ctrl+Z / Ctrl+Y) & Phím tắt lâm sàng (V, B, E, 1, 2, 4, [, ], M, F, Esc)
+  // Phím tắt chuyển lát (ArrowLeft/Right/Up/Down), Undo/Redo (Ctrl+Z / Ctrl+Y) & Phím tắt lâm sàng (V, B, E, 1, 2, 4, [, ], M, C, F, I, Esc)
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isEditableElementFocused(e.target) || isAnyModalOpen) {
@@ -1266,6 +1269,11 @@ export function ViewerWorkspacePage() {
         handleToggleMaskOverlay();
         return;
       }
+      if (keyLower === 'c') {
+        e.preventDefault();
+        toggleCrosshair();
+        return;
+      }
       if (keyLower === 'f') {
         e.preventDefault();
         setIsFullscreen((prev) => !prev);
@@ -1291,6 +1299,7 @@ export function ViewerWorkspacePage() {
     setActiveLabel,
     setBrushRadius,
     handleToggleMaskOverlay,
+    toggleCrosshair,
   ]);
 
   const commitSliceInput = () => {
@@ -2711,6 +2720,26 @@ export function ViewerWorkspacePage() {
                   )}
                   <span>{maskOpacityPercent}%</span>
                 </button>
+
+                <button
+                  type="button"
+                  aria-label="Ẩn/Hiện thanh chữ thập"
+                  aria-pressed={showCrosshair}
+                  title={
+                    showCrosshair
+                      ? 'Ẩn thanh chữ thập tâm chiếu (Phím C)'
+                      : 'Hiện thanh chữ thập tâm chiếu (Phím C)'
+                  }
+                  onClick={toggleCrosshair}
+                  className={cn(
+                    'inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border transition-colors duration-150',
+                    showCrosshair
+                      ? 'border-sky-500/40 bg-sky-950/60 text-sky-300 hover:bg-sky-900/70'
+                      : 'border-[var(--viewer-border)] bg-[var(--viewer-bg)] text-[var(--viewer-text-muted)] hover:bg-[var(--viewer-raised)] hover:text-[var(--viewer-text)]',
+                  )}
+                >
+                  <Crosshair className="size-3.5" aria-hidden="true" />
+                </button>
               </div>
             </div>
 
@@ -2838,6 +2867,7 @@ export function ViewerWorkspacePage() {
                     zoomLevel={zoomLevel}
                     panOffset={panOffset}
                     crosshairVoxel={crosshairVoxel}
+                    showCrosshair={showCrosshair}
                     renderRevision={renderRevision}
                     fillContainer
                     isFullscreen={isFullscreen}
@@ -2882,6 +2912,7 @@ export function ViewerWorkspacePage() {
                   zoomLevel={zoomLevel}
                   panOffset={panOffset}
                   crosshairVoxel={crosshairVoxel}
+                  showCrosshair={showCrosshair}
                   renderRevision={renderRevision}
                   fillContainer
                   isFullscreen={isFullscreen}
@@ -2954,6 +2985,7 @@ export function ViewerWorkspacePage() {
                     zoomLevel={zoomLevel}
                     panOffset={panOffset}
                     crosshairVoxel={crosshairVoxel}
+                    showCrosshair={showCrosshair}
                     renderRevision={renderRevision}
                     fillContainer
                     isFullscreen={isFullscreen}
@@ -3009,6 +3041,7 @@ export function ViewerWorkspacePage() {
                   zoomLevel={zoomLevel}
                   panOffset={panOffset}
                   crosshairVoxel={crosshairVoxel}
+                  showCrosshair={showCrosshair}
                   renderRevision={renderRevision}
                   fillContainer
                   isFullscreen={isFullscreen}
@@ -3053,6 +3086,7 @@ export function ViewerWorkspacePage() {
                   zoomLevel={zoomLevel}
                   panOffset={panOffset}
                   crosshairVoxel={crosshairVoxel}
+                  showCrosshair={showCrosshair}
                   renderRevision={renderRevision}
                   fillContainer
                   isFullscreen={isFullscreen}
@@ -3098,6 +3132,7 @@ export function ViewerWorkspacePage() {
                   zoomLevel={zoomLevel}
                   panOffset={panOffset}
                   crosshairVoxel={crosshairVoxel}
+                  showCrosshair={showCrosshair}
                   renderRevision={renderRevision}
                   fillContainer
                   isFullscreen={isFullscreen}

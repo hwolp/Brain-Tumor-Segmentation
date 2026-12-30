@@ -45,6 +45,7 @@ export interface SliceCanvasPaneProps {
   zoomLevel: number;
   panOffset: ViewerPanOffset;
   crosshairVoxel: [number, number, number] | null;
+  showCrosshair?: boolean;
   renderRevision: number;
   isMaximized?: boolean;
   isFullscreen?: boolean;
@@ -149,6 +150,7 @@ export function SliceCanvasPane({
   zoomLevel,
   panOffset,
   crosshairVoxel,
+  showCrosshair = true,
   renderRevision,
   isMaximized = false,
   isFullscreen = false,
@@ -433,8 +435,8 @@ export function SliceCanvasPane({
 
     ctx.putImageData(imageData, 0, 0);
 
-    // Vẽ crosshair đồng bộ nếu có
-    if (crosshairVoxel) {
+    // Vẽ crosshair đồng bộ nếu đang bật hiển thị
+    if (showCrosshair && crosshairVoxel) {
       const ch = voxelCoordToDisplayPoint(crosshairVoxel, plane, affine, shape);
       ctx.save();
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
@@ -461,6 +463,7 @@ export function SliceCanvasPane({
     customMaskPalette,
     windowLevel,
     crosshairVoxel,
+    showCrosshair,
     renderRevision,
   ]);
 
@@ -957,6 +960,9 @@ export function SliceCanvasPane({
               width={axes.colDim}
               height={axes.rowDim}
               aria-label={canvasAriaLabel ?? title}
+              data-crosshair-visible={
+                showCrosshair && Boolean(crosshairVoxel) ? 'true' : 'false'
+              }
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerLeave={handlePointerLeave}

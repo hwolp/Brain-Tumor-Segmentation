@@ -1835,6 +1835,32 @@ describe('P4 ViewerWorkspacePage Interactive Flows (QA-MASK-02/04/05)', () => {
     fireEvent.keyDown(window, { key: 'm' });
     expect(useViewerStore.getState().maskOpacityPercent).toBe(40);
 
+    // Nút và phím C ẩn/hiện thanh chữ thập mà vẫn giữ nguyên crosshairVoxel; Ctrl+C không bị chặn
+    const crosshairBtn = screen.getByRole('button', {
+      name: 'Ẩn/Hiện thanh chữ thập',
+    });
+    const crosshairBeforeToggle = useViewerStore.getState().crosshairVoxel;
+    expect(crosshairBeforeToggle).not.toBeNull();
+    expect(useViewerStore.getState().showCrosshair).toBe(true);
+    expect(crosshairBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(editCanvas).toHaveAttribute('data-crosshair-visible', 'true');
+
+    await user.click(crosshairBtn);
+    expect(useViewerStore.getState().showCrosshair).toBe(false);
+    expect(useViewerStore.getState().crosshairVoxel).toEqual(
+      crosshairBeforeToggle,
+    );
+    expect(crosshairBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(editCanvas).toHaveAttribute('data-crosshair-visible', 'false');
+
+    fireEvent.keyDown(window, { key: 'c', ctrlKey: true });
+    expect(useViewerStore.getState().showCrosshair).toBe(false);
+
+    fireEvent.keyDown(window, { key: 'c' });
+    expect(useViewerStore.getState().showCrosshair).toBe(true);
+    expect(crosshairBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(editCanvas).toHaveAttribute('data-crosshair-visible', 'true');
+
     // 4. Lăn chuột (Wheel) non-passive chuyển lát cắt, nhảy nhanh ±5 lát (Shift+Wheel), Zoom (Ctrl+Wheel) & Cỡ cọ (Alt+Wheel)
     const sliceBeforeWheel = useViewerStore.getState().currentSliceZeroBased;
     const wheelDownEvent = new WheelEvent('wheel', {

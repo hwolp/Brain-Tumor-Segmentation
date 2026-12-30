@@ -43,6 +43,7 @@ export interface ViewerState {
   panOffset: ViewerPanOffset;
   windowLevel: ViewerWindowLevel;
   crosshairVoxel: [number, number, number] | null;
+  showCrosshair: boolean;
   setCaseContext: (caseId: string | null, activeVersionId?: string | null) => void;
   setActiveVersionId: (versionId: string | null) => void;
   setLayoutMode: (mode: ViewerLayoutMode) => void;
@@ -67,6 +68,8 @@ export interface ViewerState {
   setPanOffset: (pan: ViewerPanOffset) => void;
   setWindowLevel: (wl: ViewerWindowLevel) => void;
   setCrosshairVoxel: (voxel: [number, number, number] | null) => void;
+  setShowCrosshair: (show: boolean) => void;
+  toggleCrosshair: () => void;
   resetViewportTransform: () => void;
   resetViewerState: () => void;
 }
@@ -93,6 +96,7 @@ const INITIAL_VIEWER_DATA = {
   panOffset: { x: 0, y: 0 },
   windowLevel: { center: 500, width: 1000 },
   crosshairVoxel: null as [number, number, number] | null,
+  showCrosshair: true,
 };
 
 export const useViewerStore = create<ViewerState>((set) => ({
@@ -146,6 +150,9 @@ export const useViewerStore = create<ViewerState>((set) => ({
       },
     }),
   setCrosshairVoxel: (crosshairVoxel) => set({ crosshairVoxel }),
+  setShowCrosshair: (showCrosshair) => set({ showCrosshair }),
+  toggleCrosshair: () =>
+    set((state) => ({ showCrosshair: !state.showCrosshair })),
   resetViewportTransform: () =>
     set({
       zoomLevel: 1,
